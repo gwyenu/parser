@@ -1,0 +1,24 @@
+FROM python:3.11-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bzip2 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir \
+    steam \
+    dota2 \
+    gevent \
+    pyyaml
+
+COPY scripts/dota_gc_daemon.py /app/dota_gc_daemon.py
+
+ENV DAEMON_HTTP_PORT=8099
+ENV PARSER_URL=http://parser:5600
+ENV DOTA2_DATA_DIR=/data
+ENV STEAM_CRED_DIR=/steam_creds
+
+EXPOSE 8099
+
+VOLUME ["/steam_creds", "/data"]
+
+CMD ["python3", "/app/dota_gc_daemon.py"]

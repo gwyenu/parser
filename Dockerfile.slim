@@ -1,0 +1,10 @@
+FROM eclipse-temurin:21-jre-alpine
+
+RUN apk add --no-cache bzip2
+
+WORKDIR /app
+COPY target/stats-0.1.0.jar /app/parser.jar
+
+EXPOSE 5600
+
+CMD ["java", "-jar", "/app/parser.jar", "5600"]
