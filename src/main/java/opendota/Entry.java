@@ -88,6 +88,26 @@ public class Entry implements Cloneable {
     public String event;
     public Integer killer;
 
+    // ===== Deep fact fields (added 2026-06-17, ADR 0004) =====
+    // file_header event fields
+    public String game_directory;
+    public Integer build_num;
+    public String demo_version_guid;
+    public Integer network_protocol;
+    public String map_name;
+    public Integer v_num;
+
+    // interval event extended fields
+    public Integer hp;
+    public Integer max_hp;
+    public Integer mp;
+    public Integer max_mp;
+    public Integer reliable_gold;
+    public Integer unreliable_gold;
+    public Float facing;
+    public List<Float> ability_cooldowns;
+    public List<String> active_modifiers;
+
     public Entry() {
     }
 

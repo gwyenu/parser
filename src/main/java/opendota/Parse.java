@@ -21,6 +21,7 @@ import skadistats.clarity.processor.stringtables.UsesStringTable;
 import skadistats.clarity.source.InputStreamSource;
 import skadistats.clarity.wire.shared.common.proto.CommonNetworkBaseTypes.CNETMsg_Tick;
 import skadistats.clarity.wire.shared.demo.proto.Demo.CDemoFileInfo;
+import skadistats.clarity.wire.shared.demo.proto.Demo.CDemoFileHeader;
 import skadistats.clarity.wire.dota.common.proto.DOTAUserMessages.CDOTAUserMsg_ChatEvent;
 import skadistats.clarity.wire.dota.common.proto.DOTAUserMessages.CDOTAUserMsg_ChatMessage;
 import skadistats.clarity.wire.dota.common.proto.DOTAUserMessages.CDOTAUserMsg_ChatWheel;
@@ -44,6 +45,33 @@ import opendota.processors.warding.OnWardKilled;
 import opendota.processors.warding.OnWardPlaced;
 
 public class Parse {
+
+    /**
+     * 无下划线变体 → 下划线规范形式。Valve 的 combat log 在不同事件里
+     * 用两种格式（camelCase vs snake_case），例如 "npc_dota_hero_spiritbreaker"
+     * vs "npc_dota_hero_spirit_breaker"。本表保证 NDJSON 输出统一为下划线形式。
+     *
+     * 11 项来自真实数据 grep（2026-06），涵盖当前所有受影响英雄。
+     * 如果 Valve 未来加新英雄且存在双形式，需在此表新增条目。
+     */
+    private static final Map<String, String> HERO_NAME_FIX = Map.ofEntries(
+        Map.entry("npc_dota_hero_bountyhunter",      "npc_dota_hero_bounty_hunter"),
+        Map.entry("npc_dota_hero_doombringer",       "npc_dota_hero_doom_bringer"),
+        Map.entry("npc_dota_hero_emberspirit",       "npc_dota_hero_ember_spirit"),
+        Map.entry("npc_dota_hero_facelessvoid",      "npc_dota_hero_faceless_void"),
+        Map.entry("npc_dota_hero_keeperofthelight",  "npc_dota_hero_keeper_of_the_light"),
+        Map.entry("npc_dota_hero_lonedruid",         "npc_dota_hero_lone_druid"),
+        Map.entry("npc_dota_hero_monkeyking",        "npc_dota_hero_monkey_king"),
+        Map.entry("npc_dota_hero_skeletonking",      "npc_dota_hero_skeleton_king"),
+        Map.entry("npc_dota_hero_spiritbreaker",      "npc_dota_hero_spirit_breaker"),
+        Map.entry("npc_dota_hero_stormspirit",       "npc_dota_hero_storm_spirit"),
+        Map.entry("npc_dota_hero_witchdoctor",       "npc_dota_hero_witch_doctor")
+    );
+
+    private static String normalizeHeroName(String name) {
+        if (name == null) return null;
+        return HERO_NAME_FIX.getOrDefault(name, name);
+    }
 
     private Float getPreciseLocation (Integer cell, Float vec) {
       return (cell*128.0f+vec)/128;
@@ -297,17 +325,33 @@ public class Parse {
         output(entry);
     }
 
+    @OnMessage(CDemoFileHeader.class)
+    public void onFileHeader(Context ctx, CDemoFileHeader message) {
+        // ADR 0004: emit file_header event so backend can route capability tags by patch version
+        Entry headerEntry = new Entry();
+        headerEntry.type = "file_header";
+        if (message.hasGameDirectory()) {
+            headerEntry.game_directory = message.getGameDirectory();
+            // game_directory looks like "/opt/srcds/dota/dota_v6788/dota"
+            // extract the v_num for patch lookup
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("dota_v(\\d+)")
+                    .matcher(message.getGameDirectory());
+            if (m.find()) {
+                try {
+                    headerEntry.v_num = Integer.parseInt(m.group(1));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        if (message.hasBuildNum()) headerEntry.build_num = message.getBuildNum();
+        if (message.hasDemoVersionGuid()) headerEntry.demo_version_guid = message.getDemoVersionGuid();
+        if (message.hasNetworkProtocol()) headerEntry.network_protocol = message.getNetworkProtocol();
+        if (message.hasMapName()) headerEntry.map_name = message.getMapName();
+        output(headerEntry);
+    }
+
     @OnMessage(CDemoFileInfo.class)
     public void onFileInfo(Context ctx, CDemoFileInfo message) {
-        // beware of 4.2b limit! we don't currently do anything with this, so we might
-        // be able to just remove this
-        // we can't use the value field since it takes Integers
-        // Entry matchIdEntry = new Entry();
-        // matchIdEntry.type = "match_id";
-        // matchIdEntry.value = message.getGameInfo().getDota().getMatchId();
-        // output(matchIdEntry);
-
-        // Extracted cosmetics data from CDOTAWearableItem entities
         Entry cosmeticsEntry = new Entry();
         cosmeticsEntry.type = "cosmetics";
         cosmeticsEntry.key = new Gson().toJson(cosmeticsMap);
@@ -337,10 +381,10 @@ public class Parse {
             Entry combatLogEntry = new Entry(time);
             combatLogEntry.type = cle.getType().name();
             // translate the fields using string tables if necessary (get*Name methods)
-            combatLogEntry.attackername = cle.getAttackerName();
-            combatLogEntry.targetname = cle.getTargetName();
-            combatLogEntry.sourcename = cle.getDamageSourceName();
-            combatLogEntry.targetsourcename = cle.getTargetSourceName();
+            combatLogEntry.attackername = normalizeHeroName(cle.getAttackerName());
+            combatLogEntry.targetname = normalizeHeroName(cle.getTargetName());
+            combatLogEntry.sourcename = normalizeHeroName(cle.getDamageSourceName());
+            combatLogEntry.targetsourcename = normalizeHeroName(cle.getTargetSourceName());
             combatLogEntry.inflictor = cle.getInflictorName();
             combatLogEntry.attackerhero = cle.isAttackerHero();
             combatLogEntry.targethero = cle.isTargetHero();
@@ -725,6 +769,45 @@ public class Parse {
                         entry.variant = variant;
                         entry.facet_hero_id = facet_hero_id;
                         entry.life_state = getEntityProperty(e, "m_lifeState", null);
+
+                        // ADR 0004: deep fact fields for JudgmentCard analysis
+                        entry.hp = getEntityProperty(e, "m_iHealth", null);
+                        entry.max_hp = getEntityProperty(e, "m_iMaxHealth", null);
+                        Float curMana = getEntityProperty(e, "m_flMana", null);
+                        Float maxMana = getEntityProperty(e, "m_flMaxMana", null);
+                        if (curMana != null) entry.mp = Math.round(curMana);
+                        if (maxMana != null) entry.max_mp = Math.round(maxMana);
+                        // facing: CBodyComponent.m_angRotation 是向量 [pitch, yaw, roll]
+                        // 不能走 getFieldPathForName（向量不是分量），直接用 e.getProperty
+                        try {
+                            Object rotObj = e.getProperty("CBodyComponent.m_angRotation");
+                            if (rotObj instanceof List) {
+                                List<?> rotList = (List<?>) rotObj;
+                                if (rotList.size() > 1 && rotList.get(1) instanceof Number) {
+                                    entry.facing = ((Number) rotList.get(1)).floatValue();
+                                }
+                            } else if (rotObj != null) {
+                                // fallback: parse from toString e.g., "[0.0, 45.0, 0.0]"
+                                String s = rotObj.toString().replaceAll("[\\[\\]]", "");
+                                String[] parts = s.split(",\\s*");
+                                if (parts.length > 1) {
+                                    entry.facing = Float.parseFloat(parts[1]);
+                                }
+                            }
+                        } catch (Exception ignored) { }
+                        // reliable / unreliable gold split — 在 dataTeam 而不是 PlayerResource
+                        if (teamSlot >= 0) {
+                            Integer reliableGold = getEntityProperty(dataTeam,
+                                    "m_vecDataTeam.%i.m_iReliableGold", teamSlot);
+                            Integer unreliableGold = getEntityProperty(dataTeam,
+                                    "m_vecDataTeam.%i.m_iUnreliableGold", teamSlot);
+                            if (reliableGold != null) entry.reliable_gold = reliableGold;
+                            if (unreliableGold != null) entry.unreliable_gold = unreliableGold;
+                        }
+                        // ability cooldowns: 4 主技能（Q/W/E/R）剩余 cd（秒）
+                        entry.ability_cooldowns = getAbilityCooldowns(ctx, e);
+                        // modifier 时序通过现有 DOTA_COMBATLOG_MODIFIER_ADD/REMOVE combatlog 提供
+                        // active_modifiers entity-level 快照延后实施（Source 2 modifier 非 entity）
                         // check if hero has been assigned to entity
                         if (hero > 0) {
                             // get the hero's entity name, ex: CDOTA_Hero_Zuus
@@ -739,22 +822,25 @@ public class Parse {
                             // capitalized and will be converted to underscore
                             String combatLogName2 = "npc_dota_hero" + ending.replaceAll("([A-Z])", "_$1").toLowerCase();
                             // System.err.format("%s, %s, %s\n", unit, combatLogName, combatLogName2);
-                            // populate for combat log mapping
+                            // populate for combat log mapping (keep both for safety)
                             name_to_slot.put(combatLogName, entry.slot);
                             name_to_slot.put(combatLogName2, entry.slot);
+
+                            // 输出统一用下划线形式（compatibility with no-underscore Valve events）
+                            String heroNameNormalized = combatLogName2;
 
                             abilities = getHeroAbilities(ctx, e);
                             for (Ability ability : abilities) {
                                 // Only push ability updates when the level changes
-                                if (abilities_tracking.get(combatLogName + ability.id) != ability.abilityLevel
+                                if (abilities_tracking.get(heroNameNormalized + ability.id) != ability.abilityLevel
                                         || abilities_tracking.isEmpty()) {
                                     Entry abilitiesEntry = new Entry(time);
                                     abilitiesEntry.type = "DOTA_ABILITY_LEVEL";
-                                    abilitiesEntry.targetname = combatLogName;
+                                    abilitiesEntry.targetname = heroNameNormalized;
                                     abilitiesEntry.valuename = ability.id;
                                     abilitiesEntry.abilitylevel = ability.abilityLevel;
-                                    // We use the combatLogName & the ability id as some ability IDs are the same
-                                    abilities_tracking.put(combatLogName + ability.id, ability.abilityLevel);
+                                    // We use the heroNameNormalized & the ability id as some ability IDs are the same
+                                    abilities_tracking.put(heroNameNormalized + ability.id, ability.abilityLevel);
                                     output(abilitiesEntry);
                                 }
                             }
@@ -764,7 +850,7 @@ public class Parse {
                                 for (Item item : entry.hero_inventory) {
                                     Entry startingItems = new Entry(time);
                                     startingItems.type = "STARTING_ITEM";
-                                    startingItems.targetname = combatLogName;
+                                    startingItems.targetname = heroNameNormalized;
                                     startingItems.valuename = item.id;
                                     startingItems.slot = entry.slot;
                                     startingItems.value = (entry.slot < 5 ? 0 : 123) + entry.slot;
@@ -784,7 +870,7 @@ public class Parse {
                                     startingItemsEntry.slot = entry.slot;
                                     startingItemsEntry.value = (entry.slot < 5 ? 0 : 123) + entry.slot;
                                     startingItemsEntry.valuename = item.id;
-                                    startingItemsEntry.targetname = combatLogName;
+                                    startingItemsEntry.targetname = heroNameNormalized;
                                     startingItemsEntry.charges = item.num_charges;
                                     output(startingItemsEntry);
                                 }
@@ -842,6 +928,53 @@ public class Parse {
             }
         }
         return abilityList;
+    }
+
+    /**
+     * ADR 0004: 主技能（Q/W/E/R）剩余冷却时间数组
+     * 只取前 4 个非天赋技能的 cd
+     */
+    private List<Float> getAbilityCooldowns(Context ctx, Entity eHero) {
+        List<Float> cds = new ArrayList<>(4);
+        Entities entities = ctx.getProcessor(Entities.class);
+        int filled = 0;
+        for (int i = 0; i < 6 && filled < 4; i++) {
+            try {
+                Integer hAbility;
+                if (eHero.hasProperty("m_hAbilities." + Util.arrayIdxToString(i))) {
+                    hAbility = eHero.getProperty("m_hAbilities." + Util.arrayIdxToString(i));
+                } else if (eHero.hasProperty("m_vecAbilities." + Util.arrayIdxToString(i))) {
+                    hAbility = eHero.getProperty("m_vecAbilities." + Util.arrayIdxToString(i));
+                } else {
+                    continue;
+                }
+                if (hAbility == null || hAbility == 0xFFFFFF) {
+                    continue;
+                }
+                Entity eAbility = entities.getByHandle(hAbility);
+                if (eAbility == null) continue;
+                Float cd = getEntityProperty(eAbility, "m_fCooldown", null);
+                cds.add(cd != null ? cd : 0f);
+                filled++;
+            } catch (Exception e) {
+                // ignore
+            }
+        }
+        return cds;
+    }
+
+    /**
+     * ADR 0004: 当前生效的 modifier 名称列表（buff/debuff 快照）
+     *
+     * 实施推迟：Source 2 引擎里 modifier 不作为独立 entity 存在，需要监听
+     * hero 的 m_PendingModifiers/m_ActiveModifiers 字段变化或解析
+     * DOTA_COMBATLOG_MODIFIER_ADD/REMOVE combat log。
+     *
+     * 当前 fallback：直接用现有 combatlog 提供的粗粒度 buff 时序事件。
+     */
+    @SuppressWarnings("unused")
+    private List<String> getActiveModifiers(Context ctx, Entity eHero) {
+        return new ArrayList<>();
     }
 
     /**
