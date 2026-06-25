@@ -652,6 +652,8 @@ public class Parse {
                             entry.type = "player_slot";
                             entry.key = String.valueOf(added);
                             entry.value = (playerTeam == 2 ? 0 : 128) + teamSlot;
+                            // role-queue 排队前在游戏内勾选的位置 (1=pos1 / 2=pos3 / 4=mid / 8=pos4 / 16=pos5)
+                            entry.lane_selection_flags = getEntityProperty(pr, "m_vecPlayerTeamData.%i.m_eLaneSelectionFlags", i);
                             playerEntries.add(entry);
                             // add it to validIndices, add 1 to added
                             validIndices[added] = i;

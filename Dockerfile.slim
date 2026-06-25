@@ -3,7 +3,7 @@ FROM eclipse-temurin:21-jre-alpine
 RUN apk add --no-cache bzip2
 
 WORKDIR /app
-COPY target/stats-0.1.0.jar /app/parser.jar
+COPY target/stats-0.2.0.jar /app/parser.jar
 
 EXPOSE 5600
 

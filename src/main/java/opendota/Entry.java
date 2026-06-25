@@ -108,6 +108,10 @@ public class Entry implements Cloneable {
     public List<Float> ability_cooldowns;
     public List<String> active_modifiers;
 
+    // role-queue 排位前在游戏内勾选的位置 (m_eLaneSelectionFlags)
+    // 1=pos1 / 2=pos3 / 4=mid / 8=pos4 / 16=pos5
+    public Integer lane_selection_flags;
+
     public Entry() {
     }
 
