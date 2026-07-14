@@ -105,7 +105,15 @@ public class Entry implements Cloneable {
     public Integer reliable_gold;
     public Integer unreliable_gold;
     public Float facing;
-    public List<Float> ability_cooldowns;
+    /**
+     * 技能冷却条目 — 自描述，带技能名，不再依赖槽位映射
+     */
+    public static class AbilityCooldownEntry {
+        public String name;       // e.g. "magnataur_skewer"
+        public Float remaining;   // 剩余冷却秒数，0=可用
+    }
+
+    public List<AbilityCooldownEntry> ability_cooldowns;
     public List<String> active_modifiers;
 
     // role-queue 排位前在游戏内勾选的位置 (m_eLaneSelectionFlags)

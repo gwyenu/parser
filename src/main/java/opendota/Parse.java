@@ -806,7 +806,7 @@ public class Parse {
                             if (reliableGold != null) entry.reliable_gold = reliableGold;
                             if (unreliableGold != null) entry.unreliable_gold = unreliableGold;
                         }
-                        // ability cooldowns: 4 主技能（Q/W/E/R）剩余 cd（秒）
+                        // ability cooldowns: 全部技能槽位（含先天/魔晶/A杖）剩余 cd（秒）
                         entry.ability_cooldowns = getAbilityCooldowns(ctx, e);
                         // modifier 时序通过现有 DOTA_COMBATLOG_MODIFIER_ADD/REMOVE combatlog 提供
                         // active_modifiers entity-level 快照延后实施（Source 2 modifier 非 entity）
@@ -933,14 +933,15 @@ public class Parse {
     }
 
     /**
-     * ADR 0004: 主技能（Q/W/E/R）剩余冷却时间数组
-     * 只取前 4 个非天赋技能的 cd
+     * 全部英雄技能槽位（含先天/魔晶/A杖）剩余冷却时间。
+     * 输出对象数组，每个元素含 name + remaining，不再依赖槽位映射。
+     * 修复 7.37+ 英雄因先天技能挤占低位槽导致终极技能被截断的问题。
      */
-    private List<Float> getAbilityCooldowns(Context ctx, Entity eHero) {
-        List<Float> cds = new ArrayList<>(4);
+    private List<Entry.AbilityCooldownEntry> getAbilityCooldowns(Context ctx, Entity eHero) {
+        List<Entry.AbilityCooldownEntry> cds = new ArrayList<>();
+        StringTable stEntityNames = ctx.getProcessor(StringTables.class).forName("EntityNames");
         Entities entities = ctx.getProcessor(Entities.class);
-        int filled = 0;
-        for (int i = 0; i < 6 && filled < 4; i++) {
+        for (int i = 0; i < 24; i++) {
             try {
                 Integer hAbility;
                 if (eHero.hasProperty("m_hAbilities." + Util.arrayIdxToString(i))) {
@@ -955,9 +956,20 @@ public class Parse {
                 }
                 Entity eAbility = entities.getByHandle(hAbility);
                 if (eAbility == null) continue;
+
+                // 技能名
+                Integer nameIdx = getAbilityEntityStringTableIndex(eAbility);
+                if (nameIdx == null) continue;
+                String abilityName = stEntityNames.getNameByIndex(nameIdx);
+                if (abilityName == null) continue;
+
+                // 冷却
                 Float cd = getEntityProperty(eAbility, "m_fCooldown", null);
-                cds.add(cd != null ? cd : 0f);
-                filled++;
+
+                Entry.AbilityCooldownEntry entry = new Entry.AbilityCooldownEntry();
+                entry.name = abilityName;
+                entry.remaining = cd != null ? cd : 0f;
+                cds.add(entry);
             } catch (Exception e) {
                 // ignore
             }
