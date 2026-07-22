@@ -1,10 +1,11 @@
-# parser
-Replay parse server generating logs from replay files
+# Replay Parser
 
-Quickstart
-----
-* Run the Java project (it'll start a webserver on port 5600)
-* Or build manually with `mvn install`
-* Run manually with `java -jar target/stats-0.1.0.jar`
-* POST a .dem replay file to the server (example: scripts/test.sh)
-* The parser returns line-delimited JSON in the HTTP response
+Java 21 replay 解析服务，默认由 Docker Compose 运行在端口 `5600`，输出 line-delimited JSON。
+
+```bash
+docker compose build parser
+docker compose up -d parser
+docker compose logs -f parser
+```
+
+修改 parser 源码后必须重新构建镜像；不能只修改后端录入层来适配新的 NDJSON 格式。

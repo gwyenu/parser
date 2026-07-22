@@ -5,6 +5,14 @@ import java.util.List;
 public class Entry implements Cloneable {
     public Integer time = 0;
     public String type;
+    /** Contract marker for a PlayerResource snapshot in the Ancient finalization window. */
+    public String snapshot_source;
+    /** Explicit provenance for final snapshot total-earned-gold. */
+    public String gold_source;
+    /** Scoreboard-equivalent GPM derived from total-earned-gold and Ancient time. */
+    public Integer gold_per_min;
+    public String gpm_source;
+    public Integer gpm_duration_seconds;
     public Integer team;
     public String unit;
     public String key;

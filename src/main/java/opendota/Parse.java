@@ -102,7 +102,8 @@ public class Parse {
     int[] validIndices = new int[numPlayers];
     boolean init = false;
     int gameStartTime = 0;
-    boolean postGame = false; // true when ancient destroyed
+    /** Observed GAME_STATE=6; retained for legacy non-fact parser work only. */
+    boolean postGame = false;
     boolean epilogue = false;
     private Gson g = new Gson();
     HashMap<String, Integer> name_to_slot = new HashMap<String, Integer>();
@@ -128,6 +129,19 @@ public class Parse {
     boolean isDraftStartTimeProcessed = false; // flag to know if draft start time is already handled
 
     boolean isDotaPlusProcessed = false;
+    boolean isFinalPlayerSnapshotEmitted = false;
+    /** Raw replay clock of the exact Ancient destruction event. */
+    Integer ancientDestructionTime = null;
+    boolean ancientAnchorFromBuildingKill = false;
+    /** Last complete PlayerResource frame observed at an integer game second. */
+    List<Entry> latestPlayerResourceFrame = List.of();
+    Integer latestPlayerResourceFrameTime = null;
+    /** Best complete frame inside [Ancient destruction, Ancient destruction + 1]. */
+    List<Entry> finalPlayerSnapshotCandidate = List.of();
+    Integer finalPlayerSnapshotCandidateTime = null;
+    /** Latest per-slot hero inventory (0-5 inventory, 6-8 backpack, 9-14 stash, 15 TP, 16 neutral),
+     *  refreshed each interval; emitted as final_item events at ancient destruction. */
+    Map<Integer, List<Item>> latestHeroInventory = new HashMap<>();
 
     // Variables to track pause timings
     boolean wasPaused = false;
@@ -147,6 +161,10 @@ public class Parse {
         isPlayerStartingItemsWritten = new ArrayList<>(Arrays.asList(new Boolean[numPlayers]));
         Collections.fill(isPlayerStartingItemsWritten, Boolean.FALSE);
         new SimpleRunner(new InputStreamSource(is)).runWith(this);
+        // A replay may end at the Ancient second. In that case there is no
+        // later tick to flush the valid same-second frame, so flush once after
+        // parsing before serializing the final NDJSON list.
+        flushFinalPlayerSnapshots();
         if (doBlob) {
             if (!epilogue) {
                 throw new RuntimeException("no epilogue");
@@ -415,6 +433,7 @@ public class Parse {
                 combatLogEntry.tracked_death = trackStatus.tracked;
                 combatLogEntry.tracked_sourcename = trackStatus.inflictor;
             }
+            observeAncientDestruction(combatLogEntry);
             if (combatLogEntry.type.equals("DOTA_COMBATLOG_GAME_STATE") && combatLogEntry.value == 6) {
                 postGame = true;
             }
@@ -848,6 +867,7 @@ public class Parse {
                             }
 
                             entry.hero_inventory = getHeroInventory(ctx, e);
+                            latestHeroInventory.put(entry.slot, entry.hero_inventory);
                             if (time - gameStartTime - 1 == 0) {
                                 for (Item item : entry.hero_inventory) {
                                     Entry startingItems = new Entry(time);
@@ -884,6 +904,13 @@ public class Parse {
                 nextInterval += INTERVAL;
             }
 
+            // Final K/D/A may come from either the Ancient-destruction second
+            // or the immediately following second. Keep the later complete
+            // PlayerResource frame when it exists; do not make exact T+1 a
+            // requirement. GAME_STATE=6 and the last interval remain only
+            // observations and never substitute for this bounded window.
+            captureFinalPlayerSnapshotCandidate(pr, rData, dData, time);
+
             // When the game is over, get dota plus levels
             if (postGame && !isDotaPlusProcessed) {
                 for (int i = 0; i < numPlayers; i++) {
@@ -900,10 +927,156 @@ public class Parse {
         }
     }
 
-    private List<Item> getHeroInventory(Context ctx, Entity eHero) {
-        List<Item> inventoryList = new ArrayList<>(6);
+    private void observeAncientDestruction(Entry combatLogEntry) {
+        if (combatLogEntry.time == null || combatLogEntry.targetname == null) return;
+        boolean ancient = "npc_dota_goodguys_fort".equals(combatLogEntry.targetname)
+            || "npc_dota_badguys_fort".equals(combatLogEntry.targetname);
+        if (!ancient) return;
 
-        for (int i = 0; i < 8; i++) {
+        boolean buildingKill = "DOTA_COMBATLOG_TEAM_BUILDING_KILL".equals(combatLogEntry.type);
+        boolean deathFallback = "DOTA_COMBATLOG_DEATH".equals(combatLogEntry.type);
+        if (!buildingKill && !deathFallback) return;
+
+        Integer previousAnchor = ancientDestructionTime;
+        if (buildingKill) {
+            if (!ancientAnchorFromBuildingKill || ancientDestructionTime == null
+                    || combatLogEntry.time < ancientDestructionTime) {
+                ancientDestructionTime = combatLogEntry.time;
+                ancientAnchorFromBuildingKill = true;
+            }
+        } else if (!ancientAnchorFromBuildingKill
+                && (ancientDestructionTime == null || combatLogEntry.time < ancientDestructionTime)) {
+            ancientDestructionTime = combatLogEntry.time;
+        }
+
+        if (!Objects.equals(previousAnchor, ancientDestructionTime)) {
+            finalPlayerSnapshotCandidate = List.of();
+            finalPlayerSnapshotCandidateTime = null;
+            promoteLatestFrameIfInsideFinalizationWindow();
+            // If another parser tick arrives in the same second, refresh the
+            // frame after the Ancient event rather than freezing a pre-event
+            // observation that happened to share its integer timestamp.
+            latestPlayerResourceFrameTime = null;
+        }
+    }
+
+    private void captureFinalPlayerSnapshotCandidate(Entity pr, Entity rData, Entity dData, Integer observedTime) {
+        if (!init || observedTime == null || isFinalPlayerSnapshotEmitted) return;
+        if (latestPlayerResourceFrameTime == null || !latestPlayerResourceFrameTime.equals(observedTime)) {
+            latestPlayerResourceFrame = buildCompleteFinalPlayerSnapshots(pr, rData, dData, observedTime);
+            latestPlayerResourceFrameTime = observedTime;
+        }
+        if (ancientDestructionTime == null) return;
+
+        if (FinalizationWindow.isInside(ancientDestructionTime, observedTime)) {
+            promoteLatestFrameIfInsideFinalizationWindow();
+            if (observedTime == ancientDestructionTime + 1) {
+                flushFinalPlayerSnapshots();
+            }
+        } else if (observedTime > ancientDestructionTime + 1) {
+            flushFinalPlayerSnapshots();
+        }
+    }
+
+    private void promoteLatestFrameIfInsideFinalizationWindow() {
+        if (isFinalPlayerSnapshotEmitted || latestPlayerResourceFrameTime == null
+                || !FinalizationWindow.isInside(ancientDestructionTime, latestPlayerResourceFrameTime)
+                || latestPlayerResourceFrame.isEmpty()
+                || !FinalizationWindow.shouldReplace(finalPlayerSnapshotCandidateTime, latestPlayerResourceFrameTime)) {
+            return;
+        }
+        finalPlayerSnapshotCandidate = latestPlayerResourceFrame;
+        finalPlayerSnapshotCandidateTime = latestPlayerResourceFrameTime;
+    }
+
+    private void flushFinalPlayerSnapshots() {
+        if (isFinalPlayerSnapshotEmitted || finalPlayerSnapshotCandidate.isEmpty()) return;
+        // ancientDestructionTime is kept on the same absolute clock as combat-log
+        // Entry.time before output(). NDJSON (and coach GPM) use game clock after
+        // subtracting gameStartTime — the same transform output() applies to times.
+        Integer gameClockAncient = toGameClockSeconds(ancientDestructionTime);
+        if (gameClockAncient == null || gameClockAncient <= 0) {
+            return;
+        }
+        for (Entry snapshot : finalPlayerSnapshotCandidate) {
+            // m_iTotalEarnedGold is the scoreboard counter. Divide by Ancient game
+            // clock seconds, not the later PlayerResource tick and not the absolute
+            // combat-log stamp that still includes pre-horn offset.
+            snapshot.gold_source = FinalizationWindow.GOLD_SOURCE;
+            snapshot.gpm_duration_seconds = gameClockAncient;
+            snapshot.gpm_source = FinalizationWindow.GPM_SOURCE;
+            snapshot.gold_per_min = FinalizationWindow.goldPerMinute(snapshot.gold, gameClockAncient);
+            output(snapshot);
+            // 终局随身物品：slot 0-5=启用, 6-8=背包备用, 9-16=基地stash
+            List<Item> finalInv = latestHeroInventory.get(snapshot.slot);
+            if (finalInv != null) {
+                for (Item item : finalInv) {
+                    if (item == null || item.id == null) continue;
+                    Entry finalItem = new Entry(snapshot.time);
+                    finalItem.type = "final_item";
+                    finalItem.slot = snapshot.slot;
+                    finalItem.hero_id = snapshot.hero_id;
+                    finalItem.itemslot = item.slot;
+                    finalItem.valuename = item.id;
+                    output(finalItem);
+                }
+            }
+        }
+        isFinalPlayerSnapshotEmitted = true;
+    }
+
+    /**
+     * Convert an absolute combat/game-rules stamp to the horn-relative clock
+     * written into NDJSON. Returns null when game zero is still unknown.
+     */
+    private Integer toGameClockSeconds(Integer absoluteSeconds) {
+        if (absoluteSeconds == null) {
+            return null;
+        }
+        if (gameStartTime == 0) {
+            return absoluteSeconds;
+        }
+        return absoluteSeconds - gameStartTime;
+    }
+
+    private List<Entry> buildCompleteFinalPlayerSnapshots(Entity pr, Entity rData, Entity dData, int snapshotTime) {
+        List<Entry> snapshots = new ArrayList<>(numPlayers);
+        for (int i = 0; i < numPlayers; i++) {
+            int index = validIndices[i];
+            Integer playerTeam = getEntityProperty(pr, "m_vecPlayerData.%i.m_iPlayerTeam", index);
+            Integer teamSlot = getEntityProperty(pr, "m_vecPlayerTeamData.%i.m_iTeamSlot", index);
+            Entity dataTeam = playerTeam != null && playerTeam == 2 ? rData : dData;
+
+            Entry snapshot = new Entry(snapshotTime);
+            snapshot.type = FinalizationWindow.SNAPSHOT_TYPE;
+            snapshot.snapshot_source = FinalizationWindow.SNAPSHOT_SOURCE;
+            snapshot.slot = i;
+            snapshot.hero_id = getEntityProperty(pr, "m_vecPlayerTeamData.%i.m_nSelectedHeroID", index);
+            snapshot.level = getEntityProperty(pr, "m_vecPlayerTeamData.%i.m_iLevel", index);
+            snapshot.kills = getEntityProperty(pr, "m_vecPlayerTeamData.%i.m_iKills", index);
+            snapshot.deaths = getEntityProperty(pr, "m_vecPlayerTeamData.%i.m_iDeaths", index);
+            snapshot.assists = getEntityProperty(pr, "m_vecPlayerTeamData.%i.m_iAssists", index);
+            if (dataTeam != null && teamSlot != null && teamSlot >= 0) {
+                snapshot.networth = getEntityProperty(dataTeam, "m_vecDataTeam.%i.m_iNetWorth", teamSlot);
+                snapshot.gold = getEntityProperty(dataTeam, "m_vecDataTeam.%i.m_iTotalEarnedGold", teamSlot);
+                snapshot.lh = getEntityProperty(dataTeam, "m_vecDataTeam.%i.m_iLastHitCount", teamSlot);
+            }
+            if (!isCompleteFinalPlayerSnapshot(snapshot)) return List.of();
+            snapshots.add(snapshot);
+        }
+        return snapshots;
+    }
+
+    private boolean isCompleteFinalPlayerSnapshot(Entry snapshot) {
+        return snapshot.slot != null && snapshot.hero_id != null && snapshot.level != null
+            && snapshot.kills != null && snapshot.deaths != null && snapshot.assists != null
+            && snapshot.networth != null && snapshot.gold != null && snapshot.lh != null;
+    }
+
+    private List<Item> getHeroInventory(Context ctx, Entity eHero) {
+        List<Item> inventoryList = new ArrayList<>(17);
+
+        for (int i = 0; i < 17; i++) {
             try {
                 Item item = getHeroItem(ctx, eHero, i);
                 if (item != null) {
