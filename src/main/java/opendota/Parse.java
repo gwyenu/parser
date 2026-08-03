@@ -36,6 +36,7 @@ import java.util.*;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.stream.Collectors;
 
 import opendota.combatlogvisitors.TrackVisitor;
 import opendota.combatlogvisitors.GreevilsGreedVisitor;
@@ -114,6 +115,32 @@ public class Parse {
     HashMap<Integer, Integer> cosmeticsMap = new HashMap<Integer, Integer>();
     HashMap<Integer, Integer> dotaplusxpMap = new HashMap<Integer, Integer>(); // playerslot, xp
     HashMap<Integer, Integer> ward_ehandle_to_slot = new HashMap<Integer, Integer>();
+    /**
+     * A player order precedes its successful DOTA_COMBATLOG_ABILITY event by a
+     * few replay ticks. Keep only a short producer-side correlation window:
+     * stale, multi-player, or multi-unit candidates remain unattributed.
+     */
+    private static final float ABILITY_ORDER_CORRELATION_WINDOW_MILLIS = 500.0f;
+    private static final int MAX_PENDING_ORDERS_PER_ABILITY = 32;
+    private static final String UNIT_ORDER_CORRELATED = "UNIT_ORDER_CORRELATED";
+    private final Map<String, ArrayDeque<PendingAbilityOrder>> pendingAbilityOrders =
+        new HashMap<>();
+
+    private record PendingAbilityOrder(
+        int tick,
+        Integer sequence,
+        int slot,
+        int unitEntityIndex,
+        String unitRaw,
+        String abilityKey,
+        int orderType,
+        Integer targetEntityIndex,
+        String targetRaw,
+        Float positionX,
+        Float positionY,
+        Float positionZ) {
+    }
+
     InputStream is = null;
     OutputStream os = null;
     private GreevilsGreedVisitor greevilsGreedVisitor;
@@ -142,6 +169,8 @@ public class Parse {
     /** Latest per-slot hero inventory (0-5 inventory, 6-8 backpack, 9-14 stash, 15 TP, 16 neutral),
      *  refreshed each interval; emitted as final_item events at ancient destruction. */
     Map<Integer, List<Item>> latestHeroInventory = new HashMap<>();
+    /** Last emitted inventory signature per slot; INVENTORY_SNAPSHOT only emits on change. */
+    Map<Integer, String> lastInventorySnapshotSignatures = new HashMap<>();
 
     // Variables to track pause timings
     boolean wasPaused = false;
@@ -246,6 +275,8 @@ public class Parse {
         return slot;
     }
 
+    @UsesStringTable("EntityNames")
+    @UsesEntities
     @OnMessage(CDOTAUserMsg_SpectatorPlayerUnitOrders.class)
     public void onSpectatorPlayerUnitOrders(Context ctx, CDOTAUserMsg_SpectatorPlayerUnitOrders message) {
         Entry entry = new Entry(time);
@@ -259,8 +290,73 @@ public class Parse {
         // System.err.println(h.getDtClass().getDtName());
         // break actions into types?
         entry.key = String.valueOf(message.getOrderType());
+        rememberPendingAbilityOrder(ctx, message, entry.slot);
         // System.err.println(message);
         output(entry);
+    }
+
+    /**
+     * Preserve exact player/unit/ability provenance from the replay order
+     * message. An order is only a candidate here: it becomes a successful cast
+     * fact later, when the combat log emits the same ability.
+     */
+    private void rememberPendingAbilityOrder(
+            Context ctx,
+            CDOTAUserMsg_SpectatorPlayerUnitOrders message,
+            Integer playerSlot) {
+        if (playerSlot == null || playerSlot < 0 || playerSlot >= numPlayers
+                || !message.hasAbilityId() || message.getAbilityId() < 0
+                || message.getUnitsCount() != 1) {
+            return;
+        }
+
+        Entities entities = ctx.getProcessor(Entities.class);
+        Entity abilityEntity = getEntityByIndex(entities, message.getAbilityId());
+        Entity unitEntity = getEntityByIndex(entities, message.getUnits(0));
+        String abilityKey = getEntityName(ctx, abilityEntity);
+        String unitRaw = normalizeHeroName(getEntityName(ctx, unitEntity));
+        if (abilityKey == null || abilityKey.isBlank()
+                || unitRaw == null || unitRaw.isBlank()) {
+            return;
+        }
+
+        Integer targetEntityIndex =
+            message.hasTargetIndex() && message.getTargetIndex() >= 0
+                ? message.getTargetIndex()
+                : null;
+        String targetRaw = targetEntityIndex == null
+            ? null
+            : normalizeHeroName(getEntityName(
+                ctx, getEntityByIndex(entities, targetEntityIndex)));
+        Float positionX = null;
+        Float positionY = null;
+        Float positionZ = null;
+        if (message.hasPosition()) {
+            var position = message.getPosition();
+            positionX = position.hasX() ? position.getX() : null;
+            positionY = position.hasY() ? position.getY() : null;
+            positionZ = position.hasZ() ? position.getZ() : null;
+        }
+
+        PendingAbilityOrder pending = new PendingAbilityOrder(
+            ctx.getTick(),
+            message.hasSequenceNumber() ? message.getSequenceNumber() : null,
+            playerSlot,
+            message.getUnits(0),
+            unitRaw,
+            abilityKey,
+            message.getOrderType(),
+            targetEntityIndex,
+            targetRaw,
+            positionX,
+            positionY,
+            positionZ);
+        ArrayDeque<PendingAbilityOrder> queue =
+            pendingAbilityOrders.computeIfAbsent(abilityKey, ignored -> new ArrayDeque<>());
+        queue.addLast(pending);
+        while (queue.size() > MAX_PENDING_ORDERS_PER_ABILITY) {
+            queue.removeFirst();
+        }
     }
 
     @OnMessage(CDOTAUserMsg_LocationPing.class)
@@ -408,6 +504,19 @@ public class Parse {
             combatLogEntry.targethero = cle.isTargetHero();
             combatLogEntry.attackerillusion = cle.isAttackerIllusion();
             combatLogEntry.targetillusion = cle.isTargetIllusion();
+            if (cle.hasAttackerTeam()) {
+                combatLogEntry.attackerteam = cle.getAttackerTeam();
+            }
+            if (cle.hasTargetTeam()) {
+                combatLogEntry.targetteam = cle.getTargetTeam();
+            }
+            if (cle.hasInflictorIsStolenAbility()) {
+                combatLogEntry.inflictor_is_stolen_ability =
+                    cle.isInflictorIsStolenAbility();
+            }
+            if (cle.getType() == DOTA_COMBATLOG_TYPES.DOTA_COMBATLOG_ABILITY) {
+                attachUnitOrderActorProvenance(ctx, combatLogEntry);
+            }
             combatLogEntry.value = cle.getValue();
             float stunDuration = cle.getStunDuration();
             if (stunDuration > 0) {
@@ -867,7 +976,11 @@ public class Parse {
                             }
 
                             entry.hero_inventory = getHeroInventory(ctx, e);
+                            entry.item_cooldowns_complete = true;
+                            entry.item_cooldowns = activeItemCooldowns(entry.hero_inventory);
                             latestHeroInventory.put(entry.slot, entry.hero_inventory);
+                            emitInventorySnapshotIfChanged(
+                                time, entry.slot, hero, heroNameNormalized, entry.hero_inventory);
                             if (time - gameStartTime - 1 == 0) {
                                 for (Item item : entry.hero_inventory) {
                                     Entry startingItems = new Entry(time);
@@ -1090,6 +1203,56 @@ public class Parse {
         return inventoryList;
     }
 
+    private void emitInventorySnapshotIfChanged(
+            int snapshotTime,
+            int slot,
+            Integer heroId,
+            String heroName,
+            List<Item> inventory) {
+        String signature = inventorySignature(inventory);
+        if (Objects.equals(lastInventorySnapshotSignatures.get(slot), signature)) return;
+
+        Entry snapshot = new Entry(snapshotTime);
+        snapshot.type = "INVENTORY_SNAPSHOT";
+        snapshot.slot = slot;
+        snapshot.hero_id = heroId;
+        snapshot.targetname = heroName;
+        snapshot.inventory_items = inventory == null ? List.of() : List.copyOf(inventory);
+        output(snapshot);
+        lastInventorySnapshotSignatures.put(slot, signature);
+    }
+
+    private String inventorySignature(List<Item> inventory) {
+        if (inventory == null || inventory.isEmpty()) return "[]";
+        return inventory.stream()
+            .sorted(Comparator.comparing(
+                item -> item.slot,
+                Comparator.nullsLast(Integer::compareTo)))
+            .map(item -> String.join(":",
+                Objects.toString(item.slot, ""),
+                Objects.toString(item.id, ""),
+                Objects.toString(item.num_charges, ""),
+                Objects.toString(item.num_secondary_charges, "")))
+            .collect(Collectors.joining("|"));
+    }
+
+    private List<Entry.ItemCooldownEntry> activeItemCooldowns(List<Item> inventory) {
+        if (inventory == null || inventory.isEmpty()) return List.of();
+        return inventory.stream()
+            .filter(item -> item.cooldown_remaining != null && item.cooldown_remaining > 0.001f)
+            .sorted(Comparator.comparing(
+                item -> item.slot,
+                Comparator.nullsLast(Integer::compareTo)))
+            .map(item -> {
+                Entry.ItemCooldownEntry cooldown = new Entry.ItemCooldownEntry();
+                cooldown.slot = item.slot;
+                cooldown.name = item.id;
+                cooldown.remaining = item.cooldown_remaining;
+                return cooldown;
+            })
+            .toList();
+    }
+
     private List<Ability> getHeroAbilities(Context ctx, Entity eHero) {
         List<Ability> abilityList = new ArrayList<>(32);
         for (int i = 0; i < 32; i++) {
@@ -1198,13 +1361,12 @@ public class Parse {
         item.id = itemName;
         item.slot = idx;
         int numCharges = eItem.getProperty("m_iCurrentCharges");
-        if (numCharges != 0) {
-            item.num_charges = numCharges;
-        }
+        // 0 也是确定的战时状态，不能省略成 JSON 缺失并在下游落成 NULL。
+        // 是否为充能型物品由物品机制字典解释；快照只忠实保存实体属性。
+        item.num_charges = numCharges;
         int numSecondaryCharges = eItem.getProperty("m_iSecondaryCharges");
-        if (numSecondaryCharges != 0) {
-            item.num_secondary_charges = numSecondaryCharges;
-        }
+        item.num_secondary_charges = numSecondaryCharges;
+        item.cooldown_remaining = getEntityProperty(eItem, "m_fCooldown", null);
         return item;
     }
 
@@ -1260,6 +1422,130 @@ public class Parse {
             return getEntityProperty(e, "m_pEntity.m_nameStringableIndex", null);
         }
         return idx;
+    }
+
+    private Entity getEntityByIndex(Entities entities, int entityIndex) {
+        // Source 2 entity indices are 14-bit. Guard malformed/-1 order fields
+        // before calling ClientFrame#getEntity, which does not bounds-check.
+        if (entityIndex < 0 || entityIndex >= 0x4000) {
+            return null;
+        }
+        return entities.getByIndex(entityIndex);
+    }
+
+    private String getEntityName(Context ctx, Entity entity) {
+        if (entity == null) {
+            return null;
+        }
+        Integer nameIndex = getAbilityEntityStringTableIndex(entity);
+        if (nameIndex == null || nameIndex < 0) {
+            return null;
+        }
+        StringTable names = ctx.getProcessor(StringTables.class).forName("EntityNames");
+        if (names == null || !names.hasIndex(nameIndex)) {
+            return null;
+        }
+        return names.getNameByIndex(nameIndex);
+    }
+
+    private void attachUnitOrderActorProvenance(Context ctx, Entry combatLogEntry) {
+        String abilityKey = combatLogEntry.inflictor;
+        String combatActorRaw = combatLogEntry.attackername;
+        if (abilityKey == null || abilityKey.isBlank()
+                || combatActorRaw == null || combatActorRaw.isBlank()) {
+            return;
+        }
+
+        ArrayDeque<PendingAbilityOrder> queue = pendingAbilityOrders.get(abilityKey);
+        if (queue == null || queue.isEmpty()) {
+            return;
+        }
+
+        int combatTick = ctx.getTick();
+        int maxTickGap = Math.max(1,
+            (int) Math.ceil(ABILITY_ORDER_CORRELATION_WINDOW_MILLIS
+                / ctx.getMillisPerTick()));
+        int oldestAcceptedTick = combatTick - maxTickGap;
+        while (!queue.isEmpty() && queue.peekFirst().tick() < oldestAcceptedTick) {
+            queue.removeFirst();
+        }
+        if (queue.isEmpty()) {
+            pendingAbilityOrders.remove(abilityKey);
+            return;
+        }
+
+        List<PendingAbilityOrder> candidates = queue.stream()
+            .filter(order -> order.tick() <= combatTick)
+            .filter(order -> actorNamesCompatible(combatActorRaw, order.unitRaw()))
+            .toList();
+        if (candidates.isEmpty()) {
+            return;
+        }
+
+        long distinctSlots = candidates.stream()
+            .map(PendingAbilityOrder::slot)
+            .distinct()
+            .count();
+        long distinctUnits = candidates.stream()
+            .map(order -> order.slot() + ":" + order.unitEntityIndex())
+            .distinct()
+            .count();
+        if (distinctSlots != 1 || distinctUnits != 1) {
+            return;
+        }
+
+        PendingAbilityOrder matched = candidates.stream()
+            .max(Comparator
+                .comparingInt(PendingAbilityOrder::tick)
+                .thenComparingInt(order ->
+                    order.sequence() == null ? Integer.MIN_VALUE : order.sequence()))
+            .orElse(null);
+        if (matched == null) {
+            return;
+        }
+
+        combatLogEntry.actor_slot = matched.slot();
+        combatLogEntry.actor_slot_resolution = UNIT_ORDER_CORRELATED;
+        combatLogEntry.actor_unit_entity_index = matched.unitEntityIndex();
+        combatLogEntry.actor_unit_raw = matched.unitRaw();
+        combatLogEntry.actor_order_type = matched.orderType();
+        combatLogEntry.actor_order_target_entity_index = matched.targetEntityIndex();
+        combatLogEntry.actor_order_target_raw = matched.targetRaw();
+        combatLogEntry.actor_order_position_x = matched.positionX();
+        combatLogEntry.actor_order_position_y = matched.positionY();
+        combatLogEntry.actor_order_position_z = matched.positionZ();
+        combatLogEntry.actor_order_tick = matched.tick();
+        combatLogEntry.actor_order_sequence = matched.sequence();
+
+        // One successful combat event consumes the preceding input attempts for
+        // that player/unit. Orders from other actors are retained for their own
+        // event or allowed to expire, although cross-actor ambiguity above
+        // intentionally prevents guessing.
+        queue.removeIf(order ->
+            order.tick() <= matched.tick()
+                && order.slot() == matched.slot()
+                && order.unitEntityIndex() == matched.unitEntityIndex());
+        if (queue.isEmpty()) {
+            pendingAbilityOrders.remove(abilityKey);
+        }
+    }
+
+    private boolean actorNamesCompatible(String combatActorRaw, String orderedUnitRaw) {
+        if (combatActorRaw.equals(orderedUnitRaw)) {
+            return true;
+        }
+        // Combat logs may append a runtime level/variant digit that the entity
+        // name omits (for example "..._bear1" versus "..._bear").
+        if (!combatActorRaw.startsWith(orderedUnitRaw)
+                || combatActorRaw.length() == orderedUnitRaw.length()) {
+            return false;
+        }
+        for (int i = orderedUnitRaw.length(); i < combatActorRaw.length(); i++) {
+            if (!Character.isDigit(combatActorRaw.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private final Object fpAbsent = new Object();

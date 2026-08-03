@@ -10,4 +10,7 @@ public class Item {
     // and num_secondary_charges for sentry wards count
     // and is considered not stackable
     Integer num_secondary_charges;
+    // Item entity m_fCooldown at this snapshot; null means the parser could not
+    // read the property, 0 means no item cooldown was active.
+    transient Float cooldown_remaining;
 }

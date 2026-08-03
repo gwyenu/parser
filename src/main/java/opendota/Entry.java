@@ -33,6 +33,27 @@ public class Entry implements Cloneable {
     public Boolean targethero;
     public Boolean attackerillusion;
     public Boolean targetillusion;
+    public Integer attackerteam;
+    public Integer targetteam;
+    public Boolean inflictor_is_stolen_ability;
+    /**
+     * Exact player attribution for a successful combat-log ability event.
+     * Populated only when the same replay tick stream contains a matching
+     * SpectatorPlayerUnitOrders cast from one unambiguous player/unit.
+     */
+    public Integer actor_slot;
+    public String actor_slot_resolution;
+    public Integer actor_unit_entity_index;
+    public String actor_unit_raw;
+    public Integer actor_order_type;
+    public Integer actor_order_target_entity_index;
+    public String actor_order_target_raw;
+    /** Raw world-space cast position from SpectatorPlayerUnitOrders, when present. */
+    public Float actor_order_position_x;
+    public Float actor_order_position_y;
+    public Float actor_order_position_z;
+    public Integer actor_order_tick;
+    public Integer actor_order_sequence;
     public Integer abilitylevel;
     public String inflictor;
     public Integer gold_reason;
@@ -52,6 +73,22 @@ public class Entry implements Cloneable {
     public Integer variant;
     public Integer facet_hero_id;
     public transient List<Item> hero_inventory;
+    /**
+     * INVENTORY_SNAPSHOT 的完整 0-16 槽位快照。只在物品/槽位/充能变化时输出，
+     * 不随每秒 interval 重复，供任意比赛时刻回看真实背包。
+     */
+    public List<Item> inventory_items;
+    /**
+     * 当前 interval 中仍在物品冷却的条目。item_cooldowns_complete=true 表示
+     * parser 已完整检查该英雄当前背包；数组缺少某物品时，该秒物品冷却为 0。
+     */
+    public static class ItemCooldownEntry {
+        public Integer slot;
+        public String name;
+        public Float remaining;
+    }
+    public Boolean item_cooldowns_complete;
+    public List<ItemCooldownEntry> item_cooldowns;
     public Integer itemslot;
     public Integer charges;
     public Integer secondary_charges;
