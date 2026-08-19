@@ -35,4 +35,16 @@ final class FinalizationWindow {
         }
         return (int) (((long) totalEarnedGold * 60L) / gameDurationSeconds);
     }
+
+    /** Build an item derived from the same absolute PlayerResource frame. */
+    static Entry finalItem(
+            int absoluteSnapshotTime, Integer slot, Integer heroId, Item item) {
+        Entry result = new Entry(absoluteSnapshotTime);
+        result.type = "final_item";
+        result.slot = slot;
+        result.hero_id = heroId;
+        result.itemslot = item.slot;
+        result.valuename = item.id;
+        return result;
+    }
 }

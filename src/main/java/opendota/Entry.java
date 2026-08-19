@@ -42,6 +42,7 @@ public class Entry implements Cloneable {
      * SpectatorPlayerUnitOrders cast from one unambiguous player/unit.
      */
     public Integer actor_slot;
+    /** UNIT_ORDER_CORRELATED or RECENT_UNIQUE_UNIT_CONTROLLER. */
     public String actor_slot_resolution;
     public Integer actor_unit_entity_index;
     public String actor_unit_raw;
