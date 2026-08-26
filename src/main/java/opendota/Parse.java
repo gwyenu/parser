@@ -36,6 +36,12 @@ import java.util.*;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.UncheckedIOException;
+import java.io.Writer;
+import java.io.BufferedWriter;
+import java.io.BufferedOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.stream.Collectors;
 
 import opendota.combatlogvisitors.TrackVisitor;
@@ -148,12 +154,17 @@ public class Parse {
 
     InputStream is = null;
     OutputStream os = null;
+    Writer ndjsonWriter = null;
     private GreevilsGreedVisitor greevilsGreedVisitor;
     private TrackVisitor trackVisitor;
     private ArrayList<Boolean> isPlayerStartingItemsWritten;
     int pingCount = 0;
     private ArrayList<Entry> logBuffer = new ArrayList<Entry>();
     int serverTick = 0;
+    private static final int STREAM_BUFFER_BYTES = 1024 * 1024;
+    private static final int NDJSON_CHAR_BUFFER_BYTES = 64 * 1024;
+    private long ndjsonWriteNanos = 0L;
+    private long ndjsonLineCount = 0L;
 
     // Draft stage variable
     boolean[] draftOrderProcessed = new boolean[24];
@@ -186,15 +197,29 @@ public class Parse {
     List<Entry> finalList = new ArrayList<Entry>();
 
     public Parse(InputStream input, OutputStream output, boolean blob) throws IOException {
+        long parseStartedNanos = System.nanoTime();
         greevilsGreedVisitor = new GreevilsGreedVisitor(name_to_slot);
         trackVisitor = new TrackVisitor();
 
         is = input;
-        os = output;
+        // HttpExchange otherwise turns every NDJSON line into a separate socket
+        // write. A bounded buffer preserves streaming/backpressure while cutting
+        // tens of thousands of tiny writes per replay.
+        os = new BufferedOutputStream(output, STREAM_BUFFER_BYTES);
         doBlob = blob;
+        if (!doBlob) {
+            // Serialize directly into the response stream. Building a String and
+            // then a byte[] for every line adds two large temporary allocations
+            // across a typical 170k-line replay.
+            ndjsonWriter = new BufferedWriter(
+                new OutputStreamWriter(os, StandardCharsets.UTF_8),
+                NDJSON_CHAR_BUFFER_BYTES);
+        }
         isPlayerStartingItemsWritten = new ArrayList<>(Arrays.asList(new Boolean[numPlayers]));
         Collections.fill(isPlayerStartingItemsWritten, Boolean.FALSE);
+        long runnerStartedNanos = System.nanoTime();
         new SimpleRunner(new InputStreamSource(is)).runWith(this);
+        long runnerFinishedNanos = System.nanoTime();
         // A replay may end at the Ancient second. In that case there is no
         // later tick to flush the valid same-second frame, so flush once after
         // parsing before serializing the final NDJSON list.
@@ -203,12 +228,29 @@ public class Parse {
             if (!epilogue) {
                 throw new RuntimeException("no epilogue");
             }
-            os.write(g.toJson(new CreateParsedDataBlob().createParsedDataBlob(this.finalList)).getBytes());
+            os.write(g.toJson(new CreateParsedDataBlob().createParsedDataBlob(this.finalList))
+                .getBytes(StandardCharsets.UTF_8));
         } else {
-            for (Entry e : finalList) {
-                os.write((g.toJson(e) + "\n").getBytes());
-            }
+            ndjsonWriter.flush();
         }
+        os.flush();
+        long parseFinishedNanos = System.nanoTime();
+        if (!doBlob) {
+            long runnerNanos = runnerFinishedNanos - runnerStartedNanos;
+            long nonOutputRunnerNanos = Math.max(0L, runnerNanos - ndjsonWriteNanos);
+            System.err.format(
+                "parse-profile: totalMs=%d runnerMs=%d ndjsonWriteMs=%d "
+                    + "nonOutputRunnerMs=%d lines=%d%n",
+                nanosToMillis(parseFinishedNanos - parseStartedNanos),
+                nanosToMillis(runnerNanos),
+                nanosToMillis(ndjsonWriteNanos),
+                nanosToMillis(nonOutputRunnerNanos),
+                ndjsonLineCount);
+        }
+    }
+
+    private static long nanosToMillis(long nanos) {
+        return java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(nanos);
     }
 
     public void output(Entry e) {
@@ -216,9 +258,20 @@ public class Parse {
             logBuffer.add(e);
         } else {
             e.time -= gameStartTime;
-            finalList.add(e);
-            // TODO if we don't want to buffer the entire log in memory and aren't assembling blob we can write to output directly here
-            // os.write((g.toJson(e) + "\n").getBytes());
+            if (doBlob) {
+                finalList.add(e);
+            } else {
+                long writeStartedNanos = System.nanoTime();
+                try {
+                    g.toJson(e, ndjsonWriter);
+                    ndjsonWriter.write('\n');
+                } catch (IOException ex) {
+                    throw new UncheckedIOException("failed to stream parser NDJSON", ex);
+                } finally {
+                    ndjsonWriteNanos += System.nanoTime() - writeStartedNanos;
+                    ndjsonLineCount++;
+                }
+            }
         }
     }
 

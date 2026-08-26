@@ -15,6 +15,8 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Timer;
@@ -36,34 +38,143 @@ public class Main {
         int port = args.length > 0 ? Integer.parseInt(args[0]) : 5600;
         HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
         server.createContext("/", new MyHandler());
+        server.createContext("/parse-file", new FileParseHandler());
         server.createContext("/healthz", new HealthHandler());
         server.createContext("/blob", new BlobHandler());
-        server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
+        int workers = boundedEnv("PARSER_WORKERS", 1, 1, 4);
+        ExecutorService requestExecutor = Executors.newFixedThreadPool(workers);
+        server.setExecutor(requestExecutor);
         server.start();
+        Runtime.getRuntime().addShutdownHook(new Thread(requestExecutor::shutdown));
 
         // Re-register ourselves
-        Timer timer = new Timer();
+        Timer timer = new Timer(true);
         TimerTask task = new RegisterTask();
         timer.schedule(task, 0, 5000);
+    }
+
+    private static int boundedEnv(String name, int fallback, int minimum, int maximum) {
+        String raw = System.getenv(name);
+        if (raw == null || raw.isBlank()) return fallback;
+        try {
+            return Math.max(minimum, Math.min(maximum, Integer.parseInt(raw)));
+        } catch (NumberFormatException ignored) {
+            return fallback;
+        }
     }
 
     static class MyHandler implements HttpHandler {
         @Override
         public void handle(HttpExchange t) throws IOException {
-            t.sendResponseHeaders(200, 0);
-            InputStream is = t.getRequestBody();
-            OutputStream os = t.getResponseBody();
-            boolean blob = false;
-            if (t.getRequestURI().getRawQuery() != null && t.getRequestURI().getRawQuery().contains("blob")) {
-                blob = true;
-            }
+            Path replay = null;
+            boolean responseStarted = false;
             try {
-                new Parse(is, os, blob);
+                // HttpServer emits response headers independently of request
+                // consumption. If 200 is sent before the POST publisher has
+                // finished, Java HttpClient treats it as an early response and
+                // may stop uploading while this handler waits for more replay
+                // bytes. Spool the request first to avoid that HTTP/1.1
+                // full-duplex deadlock without retaining an 80MB+ replay on
+                // the Java heap.
+                replay = Files.createTempFile("dota-parser-request-", ".dem");
+                try (InputStream request = t.getRequestBody()) {
+                    Files.copy(request, replay, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+                if (Files.size(replay) < 4) {
+                    t.sendResponseHeaders(400, 0);
+                    responseStarted = true;
+                    t.getResponseBody().close();
+                    return;
+                }
+
+                t.sendResponseHeaders(200, 0);
+                responseStarted = true;
+                boolean blob = t.getRequestURI().getRawQuery() != null
+                    && t.getRequestURI().getRawQuery().contains("blob");
+                try (InputStream is = Files.newInputStream(replay);
+                     OutputStream os = t.getResponseBody()) {
+                    new Parse(is, os, blob);
+                }
             } catch (Exception e) {
                 e.printStackTrace();
+                if (!responseStarted) {
+                    t.sendResponseHeaders(500, 0);
+                    t.getResponseBody().close();
+                }
+            } finally {
+                if (replay != null) Files.deleteIfExists(replay);
             }
-            os.close();
         }
+    }
+
+    /**
+     * Same-node production path. The request carries only the match id; replay
+     * bytes stay in the read-only shared volume instead of being uploaded and
+     * spooled into a second temporary file.
+     */
+    static class FileParseHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange exchange) throws IOException {
+            boolean responseStarted = false;
+            long startedNanos = System.nanoTime();
+            try {
+                if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+                    exchange.getResponseHeaders().set("Allow", "POST");
+                    sendEmpty(exchange, 405);
+                    return;
+                }
+
+                Map<String, String> query = splitQuery(exchange.getRequestURI());
+                String matchId = query.get("match_id");
+                if (matchId == null || !matchId.matches("\\d{9,10}")) {
+                    sendEmpty(exchange, 400);
+                    return;
+                }
+
+                Path configuredRoot = Path.of(
+                    System.getenv().getOrDefault("PARSER_REPLAY_ROOT", "/data/replays"))
+                    .toAbsolutePath().normalize();
+                Path replay = configuredRoot.resolve(matchId + ".dem").normalize();
+                if (!replay.startsWith(configuredRoot)
+                        || Files.isSymbolicLink(replay)
+                        || !Files.isRegularFile(replay)) {
+                    sendEmpty(exchange, 404);
+                    return;
+                }
+
+                Path realRoot = configuredRoot.toRealPath();
+                Path realReplay = replay.toRealPath();
+                if (!realReplay.startsWith(realRoot)
+                        || Files.isSymbolicLink(realReplay)
+                        || Files.size(realReplay) < 4) {
+                    sendEmpty(exchange, 400);
+                    return;
+                }
+
+                exchange.getRequestBody().close();
+                exchange.getResponseHeaders().set(
+                    "X-Replay-Bytes", Long.toString(Files.size(realReplay)));
+                exchange.sendResponseHeaders(200, 0);
+                responseStarted = true;
+                try (InputStream input = Files.newInputStream(realReplay);
+                     OutputStream output = exchange.getResponseBody()) {
+                    new Parse(input, output, false);
+                }
+                long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(
+                    System.nanoTime() - startedNanos);
+                System.err.format(
+                    "parse-file: match=%s replayBytes=%d elapsedMs=%d%n",
+                    matchId, Files.size(realReplay), elapsedMillis);
+            } catch (Exception e) {
+                e.printStackTrace();
+                if (!responseStarted) sendEmpty(exchange, 500);
+            }
+        }
+    }
+
+    private static void sendEmpty(HttpExchange exchange, int status) throws IOException {
+        exchange.sendResponseHeaders(status, -1);
+        exchange.close();
     }
 
     static class HealthHandler implements HttpHandler {
@@ -206,9 +317,11 @@ public class Main {
     public static Map<String, String> splitQuery(URI uri) throws UnsupportedEncodingException {
         Map<String, String> query_pairs = new LinkedHashMap<String, String>();
         String query = uri.getQuery();
+        if (query == null || query.isBlank()) return query_pairs;
         String[] pairs = query.split("&");
         for (String pair : pairs) {
             int idx = pair.indexOf("=");
+            if (idx <= 0) continue;
             query_pairs.put(URLDecoder.decode(pair.substring(0, idx), "UTF-8"),
                     URLDecoder.decode(pair.substring(idx + 1), "UTF-8"));
         }
