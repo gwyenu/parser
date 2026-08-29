@@ -47,6 +47,20 @@ import opendota.processors.warding.OnWardPlaced;
 
 public class Parse {
 
+    record VisibilityPair(Boolean radiant, Boolean dire) {
+    }
+
+    static VisibilityPair normalizeVisibilityPair(
+            boolean hasRadiant,
+            boolean radiant,
+            boolean hasDire,
+            boolean dire) {
+        if (!hasRadiant && !hasDire) {
+            return new VisibilityPair(null, null);
+        }
+        return new VisibilityPair(radiant, dire);
+    }
+
     /**
      * 无下划线变体 → 下划线规范形式。Valve 的 combat log 在不同事件里
      * 用两种格式（camelCase vs snake_case），例如 "npc_dota_hero_spiritbreaker"
@@ -548,6 +562,14 @@ public class Parse {
                         exactOrderObserved)) {
                     attachRecentUniqueController(ctx, combatLogEntry);
                 }
+                // visibility 是成对编码的 block：任一侧有 presence 时，同时写出两侧。
+                VisibilityPair visibility = normalizeVisibilityPair(
+                        cle.hasVisibleRadiant(),
+                        cle.isVisibleRadiant(),
+                        cle.hasVisibleDire(),
+                        cle.isVisibleDire());
+                combatLogEntry.visible_radiant = visibility.radiant();
+                combatLogEntry.visible_dire = visibility.dire();
             }
             combatLogEntry.value = cle.getValue();
             float stunDuration = cle.getStunDuration();

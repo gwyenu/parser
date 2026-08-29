@@ -36,6 +36,11 @@ public class Entry implements Cloneable {
     public Integer attackerteam;
     public Integer targetteam;
     public Boolean inflictor_is_stolen_ability;
+    // 动作瞬间物理施法者是否被天辉/夜魇看见（仅 DOTA_COMBATLOG_ABILITY / DOTA_COMBATLOG_ITEM 写入）
+    // visibility block 两侧均无 presence 时为 null/null；任一侧有 presence 时两侧都写入，
+    // 另一侧由协议 getter 的默认 false 表示。
+    public Boolean visible_radiant;
+    public Boolean visible_dire;
     /**
      * Exact player attribution for a successful combat-log ability event.
      * Populated only when the same replay tick stream contains a matching
