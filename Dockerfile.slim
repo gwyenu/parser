@@ -6,9 +6,13 @@ RUN mvn -q -Dmaven.test.skip=true dependency:go-offline
 COPY src ./src
 RUN mvn -q -Dmaven.test.skip=true package
 
-FROM eclipse-temurin:21-jre-alpine
+FROM eclipse-temurin:21-jre-noble
 
-RUN apk add --no-cache bzip2
+# Clarity's Snappy JNI binary is built against glibc. Alpine's musl runtime
+# starts the parser but fails only when a replay worker first touches Snappy.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends bzip2 \
+ && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY --from=build /workspace/target/stats-0.2.0.jar /app/parser.jar
