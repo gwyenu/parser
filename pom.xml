@@ -36,7 +36,8 @@
         <dependency>
             <groupId>com.skadistats</groupId>
             <artifactId>clarity</artifactId>
-            <version>4.0.1</version>
+            <!-- 4.0.3 honors fixed8 encoders; older decoders desync on recent Dota wearables. -->
+            <version>4.0.3</version>
         </dependency>
 
         <dependency>
