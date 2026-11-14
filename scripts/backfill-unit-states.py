@@ -32,8 +32,13 @@ for mid in a.matches:
  with tempfile.TemporaryDirectory(prefix='unit-state-') as tmp:
   if not replay.exists():
    replay=Path(tmp)/f'{mid}.dem'
-   with bz2.open(packed,'rb') as src,replay.open('wb') as dst:
-    import shutil;shutil.copyfileobj(src,dst)
+   import shutil
+   with packed.open('rb') as raw:magic=raw.read(4)
+   if magic==b'\x28\xb5\x2f\xfd':  # Valve now serves zstd under the .bz2 name (same check as ReplayDownloadService)
+    import zstandard
+    with packed.open('rb') as src,replay.open('wb') as dst:zstandard.ZstdDecompressor().copy_stream(src,dst)
+   else:
+    with bz2.open(packed,'rb') as src,replay.open('wb') as dst:shutil.copyfileobj(src,dst)
   hasher=hashlib.sha256()
   with replay.open('rb') as source:
    for chunk in iter(lambda:source.read(1024*1024),b''):hasher.update(chunk)
