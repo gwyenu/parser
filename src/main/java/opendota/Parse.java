@@ -20,6 +20,7 @@ import skadistats.clarity.processor.stringtables.StringTables;
 import skadistats.clarity.processor.stringtables.UsesStringTable;
 import skadistats.clarity.source.InputStreamSource;
 import skadistats.clarity.wire.shared.common.proto.CommonNetworkBaseTypes.CNETMsg_Tick;
+import skadistats.clarity.processor.reader.OnTickEnd;
 import skadistats.clarity.wire.shared.demo.proto.Demo.CDemoFileInfo;
 import skadistats.clarity.wire.shared.demo.proto.Demo.CDemoFileHeader;
 import skadistats.clarity.wire.dota.common.proto.DOTAUserMessages.CDOTAUserMsg_ChatEvent;
@@ -272,6 +273,7 @@ public class Parse {
             logBuffer.add(e);
         } else {
             e.time -= gameStartTime;
+            if (e.fine_time != null) e.fine_time -= gameStartTime;
             if (doBlob) {
                 finalList.add(e);
             } else {
@@ -366,6 +368,109 @@ public class Parse {
         rememberPendingAbilityOrder(ctx, message, entry.slot);
         // System.err.println(message);
         output(entry);
+        outputIntentOrder(ctx, message, e);
+    }
+
+    // ---------- 意图层（G2 阶段 9 T9.10）：每条玩家指令带镜头、光标；每 0.5 秒每人一行镜头 ----------
+    static final int INTENT_CAMERA_TICKS = 15;   // 0.5 秒（30 tick/秒）
+    int lastIntentCameraTick = -1_000_000;
+
+    /** 亚秒级时间，口径同 time：暂停中用暂停开始 tick，减去累计暂停 tick。 */
+    private Float intentTime(Entities entities) {
+        Entity grp = entities.getByDtName("CDOTAGamerulesProxy");
+        if (grp == null) return null;
+        Boolean paused = getEntityProperty(grp, "m_pGameRules.m_bGamePaused", null);
+        Integer pauseStart = getEntityProperty(grp, "m_pGameRules.m_nPauseStartTick", null);
+        Integer pausedTicks = getEntityProperty(grp, "m_pGameRules.m_nTotalPausedTicks", null);
+        int tick = Boolean.TRUE.equals(paused) && pauseStart != null ? pauseStart : serverTick;
+        return (tick - (pausedTicks == null ? 0 : pausedTicks)) / 30f;
+    }
+
+    private static Float worldX(Parse p, Entity e) { return worldAxis(p, e, "X"); }
+    private static Float worldY(Parse p, Entity e) { return worldAxis(p, e, "Y"); }
+    private static Float worldAxis(Parse p, Entity e, String axis) {
+        if (e == null) return null;
+        Integer cell = p.getEntityProperty(e, "CBodyComponent.m_cell" + axis, null);
+        Float vec = p.getEntityProperty(e, "CBodyComponent.m_vec" + axis, null);
+        return cell == null || vec == null ? null : (cell - 128) * 128 + vec;
+    }
+
+    /** 真人玩家控制器：玩家 ID 为偶数 0–18；奇数是观战/转播。 */
+    private Integer intentPlayerSlot(Entity controller) {
+        Integer id = getEntityProperty(controller, "m_nPlayerID", null);
+        if (id == null) id = getEntityProperty(controller, "m_iPlayerID", null);
+        return id == null || id < 0 || id % 2 != 0 || id > 18 ? null : id / 2;
+    }
+
+    private Entity handleEntity(Entities entities, Integer handle) {
+        return handle == null ? null : getEntityByIndex(entities, handle & 0x3FFF);
+    }
+
+    private static String dtName(Entity e) { return e == null ? null : e.getDtClass().getDtName(); }
+
+    private void outputIntentOrder(Context ctx, CDOTAUserMsg_SpectatorPlayerUnitOrders message, Entity controller) {
+        Entities entities = ctx.getProcessor(Entities.class);
+        Integer slot = intentPlayerSlot(controller);
+        if (slot == null && message.getUnitsCount() > 0) {
+            slot = intentPlayerSlot(getEntityByIndex(entities, message.getUnits(0)));
+        }
+        Float t = intentTime(entities);
+        if (slot == null || t == null) return;
+        Entry entry = new Entry(time);
+        entry.type = "intent_order";
+        entry.slot = slot;
+        entry.fine_time = t;
+        entry.order_type = message.getOrderType();
+        entry.order_queue = message.getQueue();
+        if (message.getUnitsCount() > 0) entry.order_unit = dtName(getEntityByIndex(entities, message.getUnits(0)));
+        if (message.hasTargetIndex() && message.getTargetIndex() >= 0) {
+            Entity target = getEntityByIndex(entities, message.getTargetIndex());
+            entry.order_target = dtName(target);
+            entry.order_target_slot = intentPlayerSlot(target);
+        }
+        if (message.hasAbilityId() && message.getAbilityId() >= 0) {
+            entry.order_ability = dtName(getEntityByIndex(entities, message.getAbilityId()));
+        }
+        if (message.hasPosition()) {
+            entry.order_x = message.getPosition().getX();
+            entry.order_y = message.getPosition().getY();
+        }
+        Entity pawn = handleEntity(entities, getEntityProperty(controller, "m_hPawn", null));
+        entry.cam_x = worldX(this, pawn);
+        entry.cam_y = worldY(this, pawn);
+        entry.cursor_x = getEntityProperty(controller, "m_iCursor.0000", null);
+        entry.cursor_y = getEntityProperty(controller, "m_iCursor.0001", null);
+        output(entry);
+    }
+
+    @UsesEntities
+    @OnTickEnd
+    public void onIntentCameraTick(Context ctx, boolean synthetic) {
+        Entities entities = ctx.getProcessor(Entities.class);
+        Float t = intentTime(entities);
+        if (t == null) return;
+        int gameTick = Math.round(t * 30);
+        if (gameTick - lastIntentCameraTick < INTENT_CAMERA_TICKS && gameTick >= lastIntentCameraTick) return;
+        lastIntentCameraTick = gameTick;
+        Iterator<Entity> controllers = entities.getAllByDtName("CDOTAPlayerController");
+        while (controllers.hasNext()) {
+            Entity c = controllers.next();
+            Integer slot = intentPlayerSlot(c);
+            if (slot == null) continue;
+            Entity pawn = handleEntity(entities, getEntityProperty(c, "m_hPawn", null));
+            Entity hero = handleEntity(entities, getEntityProperty(c, "m_hAssignedHero", null));
+            Entry entry = new Entry(time);
+            entry.type = "intent_camera";
+            entry.slot = slot;
+            entry.fine_time = t;
+            entry.cam_x = worldX(this, pawn);
+            entry.cam_y = worldY(this, pawn);
+            entry.hero_x = worldX(this, hero);
+            entry.hero_y = worldY(this, hero);
+            entry.cursor_x = getEntityProperty(c, "m_iCursor.0000", null);
+            entry.cursor_y = getEntityProperty(c, "m_iCursor.0001", null);
+            output(entry);
+        }
     }
 
     private void rememberObservedUnitControllers(

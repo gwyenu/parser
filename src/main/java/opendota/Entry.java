@@ -60,6 +60,25 @@ public class Entry implements Cloneable {
     public Float actor_order_position_z;
     public Integer actor_order_tick;
     public Integer actor_order_sequence;
+    // ---- 意图层（G2 阶段 9 T9.10）：玩家指令和镜头 ----
+    /** 亚秒级比赛时间（秒），与 time 同口径：(服务器 tick − 累计暂停 tick)/30 − gameStartTime。 */
+    public Float fine_time;
+    /** intent_order：指令类型（DOTA_UNIT_ORDER 数值）、第一个受令单位 / 目标 / 技能的实体类名、目标所属玩家槽、落点、是否排队。 */
+    public Integer order_type;
+    public String order_unit;
+    public String order_target;
+    public Integer order_target_slot;
+    public String order_ability;
+    public Float order_x;
+    public Float order_y;
+    public Boolean order_queue;
+    /** intent_order / intent_camera：下令或采样那一刻的镜头（PlayerPawn 世界坐标）、屏幕光标原始值；intent_camera 另带英雄世界坐标。 */
+    public Float cam_x;
+    public Float cam_y;
+    public Integer cursor_x;
+    public Integer cursor_y;
+    public Float hero_x;
+    public Float hero_y;
     public Integer abilitylevel;
     public String inflictor;
     public Integer gold_reason;
