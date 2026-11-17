@@ -1,5 +1,7 @@
 # Independent unit-state interval backfill
 
+> 11-17 起正式解析直接输出 `unit_state` 行（`opendota/UnitStateTracker`，口径与本工具逐字一致），后端导入时一并入库。本脚本只用于给旧解析结果补数。
+
 Build with Java 21, from the formal platform root:
 
 ```sh
