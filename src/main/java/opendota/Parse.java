@@ -239,6 +239,7 @@ public class Parse {
         // later tick to flush the valid same-second frame, so flush once after
         // parsing before serializing the final NDJSON list.
         flushFinalPlayerSnapshots();
+        for (Entry e : unitStates.finish()) output(e);
         if (doBlob) {
             if (!epilogue) {
                 throw new RuntimeException("no epilogue");
@@ -814,6 +815,15 @@ public class Parse {
     @OnMessage(CNETMsg_Tick.class)
     public void onMessage(CNETMsg_Tick message) {
         serverTick = message.getTick();
+    }
+
+    /** 英雄引擎状态区间，整局读完后一次输出（见 UnitStateTracker）。 */
+    final UnitStateTracker unitStates = new UnitStateTracker();
+
+    @UsesEntities
+    @OnTickEnd
+    public void onUnitStateTick(Context ctx, boolean synthetic) {
+        unitStates.tick(ctx, synthetic, serverTick);
     }
 
     @UsesStringTable("EntityNames")

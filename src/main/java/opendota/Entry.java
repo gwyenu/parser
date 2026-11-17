@@ -79,6 +79,16 @@ public class Entry implements Cloneable {
     public Integer cursor_y;
     public Float hero_x;
     public Float hero_y;
+    // ---- 单位状态（T10.3 后续）：英雄引擎状态位区间，口径同 spike/UnitStateBackfill ----
+    /** unit_state：状态位号、名字（固定版本公开枚举）、起止比赛秒（六位小数文本）、起止是否因观测缺口、英雄实体句柄、枚举指纹。 */
+    public Integer unit_state_bit;
+    public String unit_state_name;
+    public String unit_state_start;
+    public String unit_state_end;
+    public Boolean unit_state_start_missing;
+    public Boolean unit_state_end_missing;
+    public Integer unit_state_handle;
+    public String unit_state_enum_sha256;
     public Integer abilitylevel;
     public String inflictor;
     public Integer gold_reason;
