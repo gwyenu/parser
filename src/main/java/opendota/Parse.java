@@ -120,6 +120,11 @@ public class Parse {
     float INTERVAL = 1;
     float nextInterval = 0;
     Integer time = 0;
+    /**
+     * 本 tick 开始时按游戏规则算出的秒。time 还会被同一 tick 里的战斗日志改写，而 tick 结束时各监听器
+     * 谁先执行由 clarity 决定、换 JVM 会变；按 tick 采样的输出用它，结果才不随运行环境变化。
+     */
+    Integer tickTime = 0;
     int numPlayers = 10;
     int[] validIndices = new int[numPlayers];
     boolean init = false;
@@ -460,7 +465,7 @@ public class Parse {
             if (slot == null) continue;
             Entity pawn = handleEntity(entities, getEntityProperty(c, "m_hPawn", null));
             Entity hero = handleEntity(entities, getEntityProperty(c, "m_hAssignedHero", null));
-            Entry entry = new Entry(time);
+            Entry entry = new Entry(tickTime);
             entry.type = "intent_camera";
             entry.slot = slot;
             entry.fine_time = t;
@@ -869,6 +874,7 @@ public class Parse {
                 int timeTick = isPaused ? getEntityProperty(grp, "m_pGameRules.m_nPauseStartTick", null) : serverTick;
                 int pausedTicks = getEntityProperty(grp, "m_pGameRules.m_nTotalPausedTicks", null);
                 time = Math.round((float) (timeTick - pausedTicks) / 30);
+                tickTime = time;
 
                 // Tracking game pauses
                 if (isPaused && !wasPaused) {
@@ -891,6 +897,7 @@ public class Parse {
 
             } else {
                 time = Math.round(oldTime);
+                tickTime = time;
             }
             // alternate to combat log for getting game zero time (looks like this is set at
             // the same time as the game start, so it's not any better for streaming)
