@@ -15,6 +15,8 @@ public class Entry implements Cloneable {
     public Integer gpm_duration_seconds;
     public Integer team;
     public String unit;
+    /** 官方实体名（EntityNames 表），和战斗日志 attackername 等同一写法；unit 是引擎类名，只用来分种类。 */
+    public String unit_name;
     public String key;
     public Integer value;
     public Float floatValue;
@@ -69,6 +71,10 @@ public class Entry implements Cloneable {
     public String order_target;
     public Integer order_target_slot;
     public String order_ability;
+    /** 上面三个的官方实体名（npc_dota_hero_zuus、npc_dota_creep_badguys_melee、zuus_arc_lightning、item_blink），和战斗日志同一写法。 */
+    public String order_unit_name;
+    public String order_target_name;
+    public String order_ability_name;
     public Float order_x;
     public Float order_y;
     public Boolean order_queue;

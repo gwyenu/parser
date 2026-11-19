@@ -58,6 +58,8 @@ import opendota.processors.warding.OnWardExpired;
 import opendota.processors.warding.OnWardKilled;
 import opendota.processors.warding.OnWardPlaced;
 
+// 单位官方名（和战斗日志同一套）在 UnitNames 表，见 officialName()。方法上的 @UsesStringTable 已占用 EntityNames，故声明在类上。
+@UsesStringTable("UnitNames")
 public class Parse {
 
     record VisibilityPair(Boolean radiant, Boolean dire) {
@@ -72,33 +74,6 @@ public class Parse {
             return new VisibilityPair(null, null);
         }
         return new VisibilityPair(radiant, dire);
-    }
-
-    /**
-     * 无下划线变体 → 下划线规范形式。Valve 的 combat log 在不同事件里
-     * 用两种格式（camelCase vs snake_case），例如 "npc_dota_hero_spiritbreaker"
-     * vs "npc_dota_hero_spirit_breaker"。本表保证 NDJSON 输出统一为下划线形式。
-     *
-     * 11 项来自真实数据 grep（2026-06），涵盖当前所有受影响英雄。
-     * 如果 Valve 未来加新英雄且存在双形式，需在此表新增条目。
-     */
-    private static final Map<String, String> HERO_NAME_FIX = Map.ofEntries(
-        Map.entry("npc_dota_hero_bountyhunter",      "npc_dota_hero_bounty_hunter"),
-        Map.entry("npc_dota_hero_doombringer",       "npc_dota_hero_doom_bringer"),
-        Map.entry("npc_dota_hero_emberspirit",       "npc_dota_hero_ember_spirit"),
-        Map.entry("npc_dota_hero_facelessvoid",      "npc_dota_hero_faceless_void"),
-        Map.entry("npc_dota_hero_keeperofthelight",  "npc_dota_hero_keeper_of_the_light"),
-        Map.entry("npc_dota_hero_lonedruid",         "npc_dota_hero_lone_druid"),
-        Map.entry("npc_dota_hero_monkeyking",        "npc_dota_hero_monkey_king"),
-        Map.entry("npc_dota_hero_skeletonking",      "npc_dota_hero_skeleton_king"),
-        Map.entry("npc_dota_hero_spiritbreaker",      "npc_dota_hero_spirit_breaker"),
-        Map.entry("npc_dota_hero_stormspirit",       "npc_dota_hero_storm_spirit"),
-        Map.entry("npc_dota_hero_witchdoctor",       "npc_dota_hero_witch_doctor")
-    );
-
-    private static String normalizeHeroName(String name) {
-        if (name == null) return null;
-        return HERO_NAME_FIX.getOrDefault(name, name);
     }
 
     private static final String SINGLETON_CLASSES =
@@ -464,14 +439,21 @@ public class Parse {
         entry.fine_time = t;
         entry.order_type = message.getOrderType();
         entry.order_queue = message.getQueue();
-        if (message.getUnitsCount() > 0) entry.order_unit = dtName(getEntityByIndex(entities, message.getUnits(0)));
+        if (message.getUnitsCount() > 0) {
+            Entity unit = getEntityByIndex(entities, message.getUnits(0));
+            entry.order_unit = dtName(unit);
+            entry.order_unit_name = officialName(ctx, unit);
+        }
         if (message.hasTargetIndex() && message.getTargetIndex() >= 0) {
             Entity target = getEntityByIndex(entities, message.getTargetIndex());
             entry.order_target = dtName(target);
+            entry.order_target_name = officialName(ctx, target);
             entry.order_target_slot = intentPlayerSlot(target);
         }
         if (message.hasAbilityId() && message.getAbilityId() >= 0) {
-            entry.order_ability = dtName(getEntityByIndex(entities, message.getAbilityId()));
+            Entity ability = getEntityByIndex(entities, message.getAbilityId());
+            entry.order_ability = dtName(ability);
+            entry.order_ability_name = officialName(ctx, ability);
         }
         if (message.hasPosition()) {
             entry.order_x = message.getPosition().getX();
@@ -526,8 +508,8 @@ public class Parse {
         Entities entities = ctx.getProcessor(Entities.class);
         for (int unitIndex = 0; unitIndex < message.getUnitsCount(); unitIndex++) {
             int entityIndex = message.getUnits(unitIndex);
-            String unitRaw = normalizeHeroName(getEntityName(
-                ctx, getEntityByIndex(entities, entityIndex)));
+            String unitRaw = officialName(
+                ctx, getEntityByIndex(entities, entityIndex));
             controlledUnitOwnerTracker.observe(
                 ctx.getTick(), playerSlot, entityIndex, unitRaw);
         }
@@ -561,8 +543,8 @@ public class Parse {
                 : null;
         String targetRaw = targetEntityIndex == null
             ? null
-            : normalizeHeroName(getEntityName(
-                ctx, getEntityByIndex(entities, targetEntityIndex)));
+            : officialName(
+                ctx, getEntityByIndex(entities, targetEntityIndex));
         Float positionX = null;
         Float positionY = null;
         Float positionZ = null;
@@ -577,8 +559,8 @@ public class Parse {
             pendingAbilityOrders.computeIfAbsent(abilityKey, ignored -> new ArrayDeque<>());
         for (int unitIndex = 0; unitIndex < message.getUnitsCount(); unitIndex++) {
             int entityIndex = message.getUnits(unitIndex);
-            String unitRaw = normalizeHeroName(getEntityName(
-                ctx, getEntityByIndex(entities, entityIndex)));
+            String unitRaw = officialName(
+                ctx, getEntityByIndex(entities, entityIndex));
             if (unitRaw == null || unitRaw.isBlank()) continue;
             queue.addLast(new PendingAbilityOrder(
                 ctx.getTick(),
@@ -803,10 +785,10 @@ public class Parse {
             Entry combatLogEntry = new Entry(time);
             combatLogEntry.type = cle.getType().name();
             // translate the fields using string tables if necessary (get*Name methods)
-            combatLogEntry.attackername = normalizeHeroName(cle.getAttackerName());
-            combatLogEntry.targetname = normalizeHeroName(cle.getTargetName());
-            combatLogEntry.sourcename = normalizeHeroName(cle.getDamageSourceName());
-            combatLogEntry.targetsourcename = normalizeHeroName(cle.getTargetSourceName());
+            combatLogEntry.attackername = cle.getAttackerName();
+            combatLogEntry.targetname = cle.getTargetName();
+            combatLogEntry.sourcename = cle.getDamageSourceName();
+            combatLogEntry.targetsourcename = cle.getTargetSourceName();
             combatLogEntry.inflictor = cle.getInflictorName();
             combatLogEntry.attackerhero = cle.isAttackerHero();
             if (cle.getType() == DOTA_COMBATLOG_TYPES.DOTA_COMBATLOG_DEATH && cle.isTargetHero()) {
@@ -1242,6 +1224,8 @@ public class Parse {
                         // System.err.format("%s, %s\n", entry.x, entry.y);
                         // get the hero's entity name, ex: CDOTA_Hero_Zuus
                         entry.unit = e.getDtClass().getDtName();
+                        // 官方实体名（npc_dota_hero_zuus），和战斗日志同一套；unit 保留类名只用于判断实体种类
+                        entry.unit_name = officialName(ctx, e);
                         entry.hero_id = hero;
                         entry.variant = variant;
                         entry.facet_hero_id = facet_hero_id;
@@ -1809,6 +1793,28 @@ public class Parse {
             return null;
         }
         return names.getNameByIndex(nameIndex);
+    }
+
+    /**
+     * 和战斗日志同一套的官方名。单位（英雄、小兵、建筑、野怪、信使、召唤物）按 m_iUnitNameStringTableIndex
+     * 查 UnitNames 表，例 npc_dota_creep_badguys_ranged、npc_dota_goodguys_tower3_bot；实体名表给单位的是地图名
+     * （npc_dota_creep_lane、dota_goodguys_tower3_top），和战斗日志对不上。技能、物品没有这个属性，取实体名表。
+     */
+    private String officialName(Context ctx, Entity entity) {
+        if (entity == null) return null;
+        try {
+            if (entity.hasProperty("m_iUnitNameStringTableIndex")) {
+                Integer idx = entity.getProperty("m_iUnitNameStringTableIndex");
+                StringTable units = ctx.getProcessor(StringTables.class).forName("UnitNames");
+                if (idx != null && idx >= 0 && units != null && units.hasIndex(idx)) {
+                    String u = units.getNameByIndex(idx);
+                    if (u != null && !u.isEmpty()) return u;
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // 取不到就退回实体名表
+        }
+        return getEntityName(ctx, entity);
     }
 
     private boolean attachUnitOrderActorProvenance(Context ctx, Entry combatLogEntry) {
