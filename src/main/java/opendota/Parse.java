@@ -1185,8 +1185,12 @@ public class Parse {
                             name_to_slot.put(combatLogName, entry.slot);
                             name_to_slot.put(combatLogName2, entry.slot);
 
-                            // 输出统一用下划线形式（compatibility with no-underscore Valve events）
-                            String heroNameNormalized = combatLogName2;
+                            // 合成事件（升级、出门装、开局购买、背包快照）的英雄名：取实体名表里的官方名
+                            // （同技能名的取法）。由类名拼的名字和官方不一致：Legion_Commander→legion__commander，
+                            // AntiMage→anti_mage（官方 antimage）。取不到时才退回拼的名字。
+                            String heroNameNormalized = officialHeroName(ctx, e);
+                            if (heroNameNormalized == null) heroNameNormalized = combatLogName2;
+                            name_to_slot.put(heroNameNormalized, entry.slot);
 
                             abilities = getHeroAbilities(ctx, e);
                             for (Ability ability : abilities) {
@@ -1645,6 +1649,18 @@ public class Parse {
         ability.abilityLevel = eAbility.getProperty("m_iLevel");
 
         return ability;
+    }
+
+    /** 英雄实体在 EntityNames 表里的名字（npc_dota_hero_xxx），取不到返回 null。 */
+    private String officialHeroName(Context ctx, Entity e) {
+        try {
+            Integer idx = getAbilityEntityStringTableIndex(e);
+            StringTable st = ctx.getProcessor(StringTables.class).forName("EntityNames");
+            String n = idx == null || st == null ? null : st.getNameByIndex(idx);
+            return n != null && n.startsWith("npc_dota_hero_") ? n : null;
+        } catch (RuntimeException ex) {
+            return null;
+        }
     }
 
     private Integer getAbilityEntityStringTableIndex(Entity e) {
