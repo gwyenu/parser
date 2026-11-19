@@ -45,6 +45,21 @@ final class UnitStateTracker {
         ENUM_SHA256 = sha256(tsv.toString());
     }
 
+    /** PlayerResource 选手数组的下标上限（引擎 MAX_PLAYERS）；属性名按下标预先拼好，每 tick 直接取。 */
+    static final int MAX_PLAYER_INDEX = 64;
+    private static final String[] HERO_HANDLE = new String[MAX_PLAYER_INDEX];
+    private static final String[] HERO_ID = new String[MAX_PLAYER_INDEX];
+    private static final String[] TEAM = new String[MAX_PLAYER_INDEX];
+
+    static {
+        for (int i = 0; i < MAX_PLAYER_INDEX; i++) {
+            String i4 = String.format(Locale.ROOT, "%04d", i);
+            HERO_HANDLE[i] = "m_vecPlayerTeamData." + i4 + ".m_hSelectedHero";
+            HERO_ID[i] = "m_vecPlayerTeamData." + i4 + ".m_nSelectedHeroID";
+            TEAM[i] = "m_vecPlayerData." + i4 + ".m_iPlayerTeam";
+        }
+    }
+
     private record Observation(int handle, long mask, double time) {}
     private record Opening(int slot, int handle, int bit, double time, boolean missing) {}
 
@@ -95,10 +110,18 @@ final class UnitStateTracker {
         }
     }
 
+    private Entity rulesEntity, playersEntity;
+
+    /** 单例实体按类名找一次后记住；实体失效（被删或换了类）才重新找。 */
+    private static Entity singleton(Entities entities, Entity cached, String dtName) {
+        if (cached != null && cached.isActive() && dtName.equals(cached.getDtClass().getDtName())) return cached;
+        return entities.stream().filter(Entities.byDtName(dtName)).findFirst().orElse(null);
+    }
+
     private void observe(Context ctx, int serverTick) {
         Entities entities = ctx.getProcessor(Entities.class);
-        Entity rules = entities.stream().filter(skadistats.clarity.processor.entities.Entities.byDtName("CDOTAGamerulesProxy")).findFirst().orElse(null);
-        Entity players = entities.stream().filter(skadistats.clarity.processor.entities.Entities.byDtName("CDOTA_PlayerResource")).findFirst().orElse(null);
+        Entity rules = rulesEntity = singleton(entities, rulesEntity, "CDOTAGamerulesProxy");
+        Entity players = playersEntity = singleton(entities, playersEntity, "CDOTA_PlayerResource");
         Number start = (Number) property(rules, "m_pGameRules.m_flGameStartTime");
         if (start == null || start.doubleValue() <= 0 || players == null) return;
         Number gameTime = (Number) property(rules, "m_pGameRules.m_fGameTime");
@@ -121,24 +144,19 @@ final class UnitStateTracker {
             return;
         }
         // 正式解析的槽位：PlayerResource 下标顺序里有效队伍玩家的序号。
-        TreeSet<Integer> indices = new TreeSet<>();
-        var paths = players.getState().fieldPathIterator();
-        while (paths.hasNext()) {
-            var fp = paths.next();
-            String name = players.getNameForFieldPath(fp);
-            if (name.endsWith(".m_hSelectedHero")) indices.add(Integer.parseInt(name.split("\\.")[1]));
-        }
+        // 选手数组连续存放，从 0 往上取到第一个缺的下标为止。
+        List<Integer> indices = new ArrayList<>();
+        for (int i = 0; i < MAX_PLAYER_INDEX && property(players, HERO_HANDLE[i]) != null; i++) indices.add(i);
         int slot = 0;
         for (int index : indices) {
-            String i4 = String.format(Locale.ROOT, "%04d", index);
-            Number team = (Number) property(players, "m_vecPlayerData." + i4 + ".m_iPlayerTeam");
+            Number team = (Number) property(players, TEAM[index]);
             if (team == null || (team.intValue() != 2 && team.intValue() != 3)) continue;
             int current = slot++;
-            Number heroId = (Number) property(players, "m_vecPlayerTeamData." + i4 + ".m_nSelectedHeroID");
+            Number heroId = (Number) property(players, HERO_ID[index]);
             if (heroId == null) throw new IllegalStateException("Missing selected hero identity");
             Integer previousHero = heroIds.put(current, heroId.intValue());
             if (previousHero != null && previousHero != heroId.intValue()) throw new IllegalStateException("Selected hero changed");
-            Number handle = (Number) property(players, "m_vecPlayerTeamData." + i4 + ".m_hSelectedHero");
+            Number handle = (Number) property(players, HERO_HANDLE[index]);
             Entity hero = handle == null ? null : entities.getByHandle(handle.intValue());
             Number mask = hero == null || !hero.isActive() ? null : (Number) property(hero, "m_nUnitState64");
             if (mask == null) {
@@ -151,14 +169,17 @@ final class UnitStateTracker {
                 before = null;
             }
             long old = before == null ? 0 : before.mask(), value = mask.longValue();
-            for (int bit = 0; bit < Long.SIZE; bit++) {
-                String key = current + ":" + bit;
+            long changed = old ^ value;
+            for (int bit = 0; changed != 0 && bit < Long.SIZE; bit++) {
                 long flag = 1L << bit;
-                if ((old & flag) != 0 && (value & flag) == 0) {
+                if ((changed & flag) == 0) continue;
+                String key = current + ":" + bit;
+                if ((old & flag) != 0) {
                     Opening opening = active.remove(key);
                     if (opening != null) close(opening, time, false);
+                } else {
+                    active.put(key, new Opening(current, hero.getHandle(), bit, time, before == null));
                 }
-                if ((value & flag) != 0 && (old & flag) == 0) active.put(key, new Opening(current, hero.getHandle(), bit, time, before == null));
             }
             last.put(current, new Observation(hero.getHandle(), value, time));
             observedSlots.add(current);
