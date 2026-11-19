@@ -1,5 +1,7 @@
 # T005 isolated unit-state experiment
 
+> 2026-11-19 升级 clarity 5.0.1 时移除了 `UnitStateSpike.java`（实验已结束，接口不兼容）。需要复现时从 parser 提交 376d5f5 取回并按 clarity 4 编译。
+
 `UnitStateSpike` uses Clarity 4.0.1 directly. It never invokes `opendota.Parse`, a service, a model, or a database. Production entry points and output formats are unchanged.
 
 Run from the platform root with Java 21:

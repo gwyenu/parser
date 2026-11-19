@@ -51,7 +51,7 @@ public final class UnitStateBackfill {
         if(synthetic||ended)return;
         build=ctx.getBuildNumber();gameVersion=ctx.getGameVersion();tickMillis=ctx.getMillisPerTick();
         var entities=ctx.getProcessor(Entities.class);
-        var rules=entities.getByDtName("CDOTAGamerulesProxy");var players=entities.getByDtName("CDOTA_PlayerResource");
+        var rules=entities.stream().filter(skadistats.clarity.processor.entities.Entities.byDtName("CDOTAGamerulesProxy")).findFirst().orElse(null);var players=entities.stream().filter(skadistats.clarity.processor.entities.Entities.byDtName("CDOTA_PlayerResource")).findFirst().orElse(null);
         Number start=(Number)property(rules,"m_pGameRules.m_flGameStartTime");
         if(start==null||start.doubleValue()<=0||players==null)return;
         Number gameTime=(Number)property(rules,"m_pGameRules.m_fGameTime");
@@ -70,7 +70,7 @@ public final class UnitStateBackfill {
         if(state!=null&&state.intValue()>=6){for(var slot:List.copyOf(last.keySet()))lose(slot);ended=true;return;}
         // The production canonical slot is the ordinal of valid team players in resource-index order.
         var indices=new TreeSet<Integer>();var paths=players.getState().fieldPathIterator();
-        while(paths.hasNext()){var fp=paths.next();String name=players.getDtClass().getNameForFieldPath(fp);if(name.endsWith(".m_hSelectedHero"))indices.add(Integer.parseInt(name.split("\\.")[1]));}
+        while(paths.hasNext()){var fp=paths.next();String name=players.getNameForFieldPath(fp);if(name.endsWith(".m_hSelectedHero"))indices.add(Integer.parseInt(name.split("\\.")[1]));}
         int slot=0;
         for(int index:indices){
             Number team=(Number)property(players,"m_vecPlayerData."+String.format(Locale.ROOT,"%04d",index)+".m_iPlayerTeam");

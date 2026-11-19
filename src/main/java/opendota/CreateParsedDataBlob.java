@@ -5,8 +5,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
@@ -51,12 +53,19 @@ class PlayerData {
     public List<Integer> lh_t = new ArrayList<>();
     public List<Integer> dn_t = new ArrayList<>();
     public List<Integer> xp_t = new ArrayList<>();
+    public List<Integer> networth_t = new ArrayList<>();
+    public List<Integer> camps_stacked_t = new ArrayList<>();
+    public List<Integer> tower_damage_t = new ArrayList<>();
+    public List<Integer> hero_damage_t = new ArrayList<>();
+    public List<Integer> hero_healing_t = new ArrayList<>();
     public List<Entry> obs_log = new ArrayList<>();
     public List<Entry> sen_log = new ArrayList<>();
     public List<Entry> obs_left_log = new ArrayList<>();
     public List<Entry> sen_left_log = new ArrayList<>();
     public List<Map<String, Object>> purchase_log = new ArrayList<>();
     public List<Map<String, Object>> kills_log = new ArrayList<>();
+    public List<Map<String, Object>> deaths_log = new ArrayList<>();
+    public List<Map<String, Object>> assists_log = new ArrayList<>();
     public List<Entry> buyback_log = new ArrayList<>();
     public List<Map<String, Object>> runes_log = new ArrayList<>();
     public List<Entry> connection_log = new ArrayList<>();
@@ -142,38 +151,75 @@ public class CreateParsedDataBlob {
 
     private Gson g = new Gson();
 
+    // Healing done to real (non-illusion) heroes, bucketed by slot and minute of
+    // the event time, then emitted as a cumulative hero_healing_t series on minute
+    // boundaries. Bucketed by event time in a pre-scan (rather than accumulated in
+    // stream order) because combat log entries can appear in the stream after the
+    // interval entry of the same game time, which would drop the final minute of
+    // a match. hero_damage_t needs none of this: it samples the game's own counter.
+    private Map<Integer, Map<Integer, Integer>> heroHealingMinuteBySlot = new HashMap<>();
+    private Map<Integer, Integer> heroHealingCumBySlot = new HashMap<>();
+
+    // Events in (60*(k-1), 60*k] belong to bucket k so they are included in the
+    // sample taken at the minute boundary 60*k
+    private int minuteBucket(Integer time) {
+        return Math.max(0, (int) Math.ceil(time / 60.0));
+    }
+
+    private void precomputeMinuteSeries(List<Entry> entries, Metadata meta) {
+        for (Entry e : entries) {
+            if (e.time == null || e.value == null) {
+                continue;
+            }
+            // healing done to real (non-illusion) heroes other than yourself
+            if ("DOTA_COMBATLOG_HEAL".equals(e.type)) {
+                if (e.targethero == null || !e.targethero ||
+                        (e.targetillusion != null && e.targetillusion) ||
+                        e.targetname == null || e.targetname.equals(e.sourcename)) {
+                    continue;
+                }
+                Integer sourceSlot = meta.hero_to_slot.get(e.sourcename);
+                if (sourceSlot == null) {
+                    continue;
+                }
+                heroHealingMinuteBySlot.computeIfAbsent(sourceSlot, k -> new HashMap<>())
+                        .merge(minuteBucket(e.time), e.value, Integer::sum);
+            }
+        }
+    }
+
     public ParsedData createParsedDataBlob(List<Entry> entries) {
         long tStart = System.currentTimeMillis();
         Metadata meta = processMetadata(entries);
         long tEnd = System.currentTimeMillis();
-        System.err.format("metadata: %sms\n", tEnd - tStart);
+        //System.err.format("metadata: %sms\n", tEnd - tStart);
 
         tStart = System.currentTimeMillis();
         List<Entry> expanded = processExpand(entries, meta);
         tEnd = System.currentTimeMillis();
-        System.err.format("expand: %sms\n", tEnd - tStart);
+        //System.err.format("expand: %sms\n", tEnd - tStart);
 
         tStart = System.currentTimeMillis();
         ParsedData parsedData = processParsedData(expanded, new ParsedData(), meta);
         tEnd = System.currentTimeMillis();
-        System.err.format("populate: %sms\n", tEnd - tStart);
+        //System.err.format("populate: %sms\n", tEnd - tStart);
 
         tStart = System.currentTimeMillis();
         parsedData.teamfights = processTeamfights(expanded, meta);
         tEnd = System.currentTimeMillis();
-        System.err.format("teamfights: %sms\n", tEnd - tStart);
+        //System.err.format("teamfights: %sms\n", tEnd - tStart);
 
         tStart = System.currentTimeMillis();
         parsedData.pauses = processPauses(entries);
         tEnd = System.currentTimeMillis();
-        System.err.format("pauses: %sms\n", tEnd - tStart);
+        //System.err.format("pauses: %sms\n", tEnd - tStart);
 
         tStart = System.currentTimeMillis();
         AllPlayersResult ap = processAllPlayers(entries, meta);
         parsedData.radiant_gold_adv = ap.radiantGoldAdv;
         parsedData.radiant_xp_adv = ap.radiantXpAdv;
         tEnd = System.currentTimeMillis();
-        System.err.format("processAllPlayers: %sms\n", tEnd - tStart);
+        //System.err.format("processAllPlayers: %sms\n", tEnd - tStart);
 
         return parsedData;
     }
@@ -310,7 +356,8 @@ public class CreateParsedDataBlob {
         } else if (e.interval != null && e.interval) {
             List<Integer> targetList = getPlayerIntegerList(player, e.type);
             targetList.add(e.value);
-        } else if (Arrays.asList("purchase_log", "kills_log", "runes_log", "neutral_tokens_log").contains(e.type)) {
+        } else if (Arrays.asList("purchase_log", "kills_log", "deaths_log", "assists_log", "runes_log",
+                "neutral_tokens_log").contains(e.type)) {
             Map<String, Object> obj = new HashMap<>();
             obj.put("time", e.time);
             obj.put("key", e.key);
@@ -327,10 +374,33 @@ public class CreateParsedDataBlob {
                 obj.put("tracked_sourcename", e.tracked_sourcename);
             }
 
+            if ("kills_log".equals(e.type) && e.smoke != null) {
+                obj.put("smoke", e.smoke);
+            }
+
+            if ("assists_log".equals(e.type) && e.ambiguous != null) {
+                obj.put("ambiguous", e.ambiguous);
+            }
+
+            if ("deaths_log".equals(e.type)) {
+                obj.put("gold_lost", e.gold_lost);
+                obj.put("gold_fed", e.gold_fed);
+                if (e.gold_fed_shared != null) {
+                    obj.put("gold_fed_shared", e.gold_fed_shared);
+                }
+                if (e.time_dead != null) {
+                    obj.put("time_dead", e.time_dead);
+                }
+            }
+
             if ("purchase_log".equals(e.type)) {
                 player.purchase_log.add(obj);
             } else if ("kills_log".equals(e.type)) {
                 player.kills_log.add(obj);
+            } else if ("deaths_log".equals(e.type)) {
+                player.deaths_log.add(obj);
+            } else if ("assists_log".equals(e.type)) {
+                player.assists_log.add(obj);
             } else if ("runes_log".equals(e.type)) {
                 player.runes_log.add(obj);
             } else if ("neutral_tokens_log".equals(e.type)) {
@@ -457,10 +527,408 @@ public class CreateParsedDataBlob {
         return (isIllusion != null && isIllusion ? "illusion_" : "") + input;
     }
 
+    // Deaths that trigger an aegis or Wraith King reincarnation are not real
+    // deaths: the scoreboard does not count them. The aegis revival leaves no
+    // combat log trace of its own, so the aegis case is detected from the
+    // pickup chat message instead: the first death of the holder within the
+    // expiry window is the reincarnation, and picking it up again opens a new
+    // window. WK's ult does apply a modifier while reincarnating, at the death
+    // itself. Both are collected in a pre-scan keyed by event time because the
+    // chat, modifier and death entries around a reincarnation are not strictly
+    // ordered in the stream. The same pass collects the deaths_log lookups:
+    // gold lost on death (a separate GOLD record, also not ordered against the
+    // death entry) and the dead stretches, which double as time_dead.
+    private static final String WK_HERO = "npc_dota_hero_skeleton_king";
+    private static final String WK_REINCARNATION_MODIFIER = "modifier_skeleton_king_reincarnation";
+    private static final int AEGIS_EXPIRY_SECONDS = 300;
+    // Reincarnation revives in ~3s; the shortest real respawn is far longer,
+    // so a WK back on his feet this fast without a buyback reincarnated
+    private static final int WK_REVIVE_MAX_SECONDS = 4;
+    // EDOTA_ModifyGold_Reason: 1 = hero death (the negative bucket in gold_reasons)
+    private static final int GOLD_REASON_DEATH = 1;
+    // 12 = hero kill, the bounty the killer and the assisters collect. It is not
+    // the mirror of reason 1: the game pays out more than the victim drops.
+    private static final int GOLD_REASON_HERO_KILL = 12;
+
+    // aegis pickups: slot -> list of {pickupTime, used}
+    private Map<Integer, List<int[]>> aegisPickupsBySlot = new HashMap<>();
+    private Map<Integer, List<Integer>> reincarnationTimesBySlot = new HashMap<>();
+    private Map<Integer, List<int[]>> deadWindowsBySlot = new HashMap<>();
+    private Map<Integer, List<Integer>> buybackTimesBySlot = new HashMap<>();
+    private Map<Integer, Map<Integer, Integer>> deathGoldBySlot = new HashMap<>();
+    // bounty paid out, keyed by the receiving team rather than by player: the
+    // gold entry names who was paid, and every payout for one death goes to the
+    // side that did the killing
+    private Map<Boolean, Map<Integer, Integer>> killGoldByTeam = new HashMap<>();
+    // which death took the bucket for a given team and second, so a later
+    // death that finds it gone can be told apart from one that paid no bounty
+    private Map<String, Entry> killGoldTakenBy = new HashMap<>();
+    private String lastKillGoldKey = null;
+    private boolean sharedGoldFed = false;
+    private Integer wkSlot = null;
+
+    // assists_log: the parser reports the assist and death counters on the tick
+    // they move, and the game credits an assist on the same tick it counts the
+    // death, so every assist lands on a tick with the deaths it can belong to.
+    // One death there settles it. With two, the player can't have assisted the
+    // one they killed, and anyone the combat log lists on a death other than its
+    // killer did get the assist. What is still left open is marked ambiguous.
+    private List<Entry> assistLog = new ArrayList<>();
+    private int ambiguousAssists = 0;
+
+    private void precomputeReincarnations(List<Entry> entries, Metadata meta) {
+        wkSlot = meta.hero_to_slot.get(WK_HERO);
+        Map<Integer, Integer> lastState = new HashMap<>();
+        Map<Integer, Integer> deadSince = new HashMap<>();
+        for (Entry e : entries) {
+            if (e.time == null) {
+                continue;
+            }
+            if (("CHAT_MESSAGE_AEGIS".equals(e.type) || "CHAT_MESSAGE_AEGIS_STOLEN".equals(e.type))
+                    && e.player1 != null) {
+                aegisPickupsBySlot.computeIfAbsent(e.player1, k -> new ArrayList<>())
+                        .add(new int[] { e.time, 0 });
+            } else if ("DOTA_COMBATLOG_MODIFIER_ADD".equals(e.type)
+                    && WK_REINCARNATION_MODIFIER.equals(e.inflictor) && e.targetname != null) {
+                Integer slot = meta.hero_to_slot.get(e.targetname);
+                if (slot != null) {
+                    reincarnationTimesBySlot.computeIfAbsent(slot, k -> new ArrayList<>()).add(e.time);
+                }
+            } else if ("DOTA_COMBATLOG_BUYBACK".equals(e.type) && e.value != null) {
+                buybackTimesBySlot.computeIfAbsent(e.value, k -> new ArrayList<>()).add(e.time);
+            } else if ("DOTA_COMBATLOG_GOLD".equals(e.type) && e.gold_reason != null
+                    && e.targetname != null && e.value != null) {
+                Integer slot = meta.hero_to_slot.get(e.targetname);
+                Integer playerSlot = slot == null ? null : meta.slot_to_player_slot.get(slot);
+                if (slot != null && e.gold_reason == GOLD_REASON_DEATH) {
+                    deathGoldBySlot.computeIfAbsent(slot, k -> new HashMap<>())
+                            .merge(e.time, Math.abs(e.value), Integer::sum);
+                } else if (playerSlot != null && e.gold_reason == GOLD_REASON_HERO_KILL) {
+                    killGoldByTeam.computeIfAbsent(isRadiant(playerSlot), k -> new HashMap<>())
+                            .merge(e.time, e.value, Integer::sum);
+                }
+            } else if ("interval".equals(e.type) && e.slot != null && e.life_state != null) {
+                Integer prev = lastState.get(e.slot);
+                if ((prev == null || prev == 0) && e.life_state != 0) {
+                    deadSince.put(e.slot, e.time);
+                } else if (prev != null && prev != 0 && e.life_state == 0) {
+                    Integer start = deadSince.remove(e.slot);
+                    if (start != null) {
+                        deadWindowsBySlot.computeIfAbsent(e.slot, k -> new ArrayList<>())
+                                .add(new int[] { start, e.time });
+                    }
+                }
+                lastState.put(e.slot, e.life_state);
+            }
+        }
+        // deaths still open when the replay ends stay out of deadWindowsBySlot:
+        // their length is unknown, so those deaths get no time_dead
+    }
+
+    private static class CountedDeath {
+        Integer slot;
+        Integer time;
+        String victim;
+        Integer killerSlot;
+        List<Integer> listed;
+    }
+
+    private void precomputeAssists(List<Entry> entries, Metadata meta) {
+        Map<Integer, List<Entry>> heroDeathsByTick = new HashMap<>();
+        Map<Integer, List<Integer>> deathTicks = new HashMap<>();
+        List<Entry> assistTicks = new ArrayList<>();
+        for (Entry e : entries) {
+            if ("assist_tick".equals(e.type)) {
+                assistTicks.add(e);
+            } else if ("death_tick".equals(e.type)) {
+                deathTicks.computeIfAbsent(e.tick, k -> new ArrayList<>()).add(e.slot);
+            } else if ("DOTA_COMBATLOG_DEATH".equals(e.type) && e.tick != null
+                    && (e.targetillusion == null || !e.targetillusion)) {
+                heroDeathsByTick.computeIfAbsent(e.tick, k -> new ArrayList<>()).add(e);
+            }
+        }
+        Map<Integer, List<CountedDeath>> countedByTick = new HashMap<>();
+        for (Map.Entry<Integer, List<Integer>> tick : deathTicks.entrySet()) {
+            for (Integer slot : tick.getValue()) {
+                CountedDeath death = new CountedDeath();
+                death.slot = slot;
+                Entry logged = loggedDeath(heroDeathsByTick, tick.getKey(), slot, meta);
+                if (logged != null) {
+                    death.victim = logged.targetname;
+                    death.time = logged.time;
+                    death.killerSlot = meta.hero_to_slot.get(logged.sourcename);
+                    death.listed = logged.assist_slots;
+                } else {
+                    // no combat log entry to take the name from: any name the
+                    // match maps to that slot
+                    for (Map.Entry<String, Integer> hero : meta.hero_to_slot.entrySet()) {
+                        if (slot.equals(hero.getValue())) {
+                            death.victim = hero.getKey();
+                            break;
+                        }
+                    }
+                }
+                countedByTick.computeIfAbsent(tick.getKey(), k -> new ArrayList<>()).add(death);
+            }
+        }
+        for (Entry increment : assistTicks) {
+            List<CountedDeath> deaths = countedByTick.get(increment.tick);
+            Integer playerSlot = meta.slot_to_player_slot.get(increment.slot);
+            if (deaths == null || playerSlot == null) {
+                continue;
+            }
+            int n = increment.value;
+            List<CountedDeath> enemies = new ArrayList<>();
+            for (CountedDeath death : deaths) {
+                Integer victimSlot = meta.slot_to_player_slot.get(death.slot);
+                if (victimSlot != null && isRadiant(victimSlot) != isRadiant(playerSlot)) {
+                    enemies.add(death);
+                }
+            }
+            // the game also credits some assists on a death on the player's own
+            // side, on the same tick; those count on the scoreboard too
+            List<CountedDeath> candidates = enemies.isEmpty() ? deaths : enemies;
+            if (candidates.size() > n) {
+                List<CountedDeath> notKilled = new ArrayList<>();
+                for (CountedDeath death : candidates) {
+                    if (!increment.slot.equals(death.killerSlot)) {
+                        notKilled.add(death);
+                    }
+                }
+                if (notKilled.size() >= n) {
+                    candidates = notKilled;
+                }
+            }
+            if (candidates.size() > n) {
+                List<CountedDeath> listed = new ArrayList<>();
+                for (CountedDeath death : candidates) {
+                    if (death.listed != null && death.listed.contains(increment.slot)) {
+                        listed.add(death);
+                    }
+                }
+                if (listed.size() >= n) {
+                    candidates = listed;
+                }
+            }
+            boolean tied = candidates.size() > n;
+            if (tied) {
+                ambiguousAssists += n;
+            }
+            for (int i = 0; i < n; i++) {
+                CountedDeath death = candidates.get(Math.min(i, candidates.size() - 1));
+                Entry assist = new Entry();
+                assist.time = death.time != null ? death.time : increment.time;
+                assist.slot = increment.slot;
+                assist.key = death.victim;
+                assist.type = "assists_log";
+                if (tied) {
+                    assist.ambiguous = true;
+                }
+                assistLog.add(assist);
+            }
+        }
+    }
+
+    // the combat log entry for a counted death, one tick before the counter moves.
+    // A Meepo death is logged once per Meepo, with the clones dying to Meepo
+    // himself, so the entry with another attacker is the one that counts
+    private Entry loggedDeath(Map<Integer, List<Entry>> heroDeathsByTick, Integer tick, Integer slot,
+            Metadata meta) {
+        for (int offset : new int[] { 1, 0, 2 }) {
+            List<Entry> logged = heroDeathsByTick.get(tick - offset);
+            if (logged == null) {
+                continue;
+            }
+            Entry match = null;
+            for (Entry e : logged) {
+                if (slot.equals(meta.hero_to_slot.get(e.targetname))) {
+                    if (match == null || (e.targetname.equals(match.sourcename)
+                            && !e.targetname.equals(e.sourcename))) {
+                        match = e;
+                    }
+                }
+            }
+            if (match != null) {
+                return match;
+            }
+        }
+        return null;
+    }
+
+    private boolean consumeReincarnationDeath(Integer slot, Integer time) {
+        if (slot == null || time == null) {
+            return false;
+        }
+        // WK's base reincarnation modifier, when logged
+        List<Integer> wk = reincarnationTimesBySlot.get(slot);
+        if (wk != null) {
+            for (Integer r : wk) {
+                if (Math.abs(r - time) <= 3) {
+                    return true;
+                }
+            }
+        }
+        // WK back on his feet within seconds and without a buyback: the
+        // scepter/facet variants of Reincarnation leave no modifier entry, but
+        // the revive shows in the life_state intervals
+        if (slot.equals(wkSlot)) {
+            List<int[]> windows = deadWindowsBySlot.get(slot);
+            if (windows != null) {
+                for (int[] w : windows) {
+                    if (w[0] >= time - 1 && w[0] <= time + 3
+                            && w[1] - w[0] <= WK_REVIVE_MAX_SECONDS
+                            && !hasBuybackBetween(slot, w[0], w[1])) {
+                        return true;
+                    }
+                }
+            }
+        }
+        // first death while holding a non-expired aegis is the aegis
+        // reincarnation; the pickup is consumed so later deaths count
+        List<int[]> pickups = aegisPickupsBySlot.get(slot);
+        if (pickups != null) {
+            for (int[] p : pickups) {
+                if (p[1] == 0 && time >= p[0] && time <= p[0] + AEGIS_EXPIRY_SECONDS) {
+                    p[1] = 1;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean hasBuybackBetween(Integer slot, int from, int to) {
+        List<Integer> times = buybackTimesBySlot.get(slot);
+        if (times == null) {
+            return false;
+        }
+        for (Integer t : times) {
+            if (t >= from && t <= to) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static final String SMOKE_MODIFIER = "modifier_smoke_of_deceit";
+    // A kill still counts as made from smoke this many seconds after the
+    // modifier broke: the smoke pops on proximity when the gank starts and the
+    // kills land over the following fight. Calibrated against Stratz's isSmoke
+    // label, whose flagged kills fall up to 29s after the break
+    private static final int SMOKE_LINGER_SECONDS = 30;
+    // Defensive close for windows with no remove event (smoke lasts up to 35s)
+    private static final int SMOKE_MAX_SECONDS = 35;
+
+    // Smoke of Deceit windows ([add, remove] of the modifier) by slot,
+    // collected in a pre-scan keyed by event time because the combat log
+    // entries around a kill are not strictly ordered in the stream
+    private Map<Integer, List<int[]>> smokeWindowsBySlot = new HashMap<>();
+
+    private void precomputeSmokeWindows(List<Entry> entries, Metadata meta) {
+        Map<Integer, Integer> openSince = new HashMap<>();
+        for (Entry e : entries) {
+            if (!SMOKE_MODIFIER.equals(e.inflictor) || e.targetname == null || e.time == null) {
+                continue;
+            }
+            Integer slot = meta.hero_to_slot.get(e.targetname);
+            if (slot == null) {
+                continue;
+            }
+            if ("DOTA_COMBATLOG_MODIFIER_ADD".equals(e.type)) {
+                openSince.putIfAbsent(slot, e.time);
+            } else if ("DOTA_COMBATLOG_MODIFIER_REMOVE".equals(e.type)) {
+                Integer start = openSince.remove(slot);
+                if (start != null) {
+                    smokeWindowsBySlot.computeIfAbsent(slot, k -> new ArrayList<>())
+                            .add(new int[] { start, e.time });
+                }
+            }
+        }
+        for (Map.Entry<Integer, Integer> open : openSince.entrySet()) {
+            smokeWindowsBySlot.computeIfAbsent(open.getKey(), k -> new ArrayList<>())
+                    .add(new int[] { open.getValue(), open.getValue() + SMOKE_MAX_SECONDS });
+        }
+    }
+
+    private boolean wasSmoked(Integer slot, Integer time) {
+        List<int[]> windows = slot == null ? null : smokeWindowsBySlot.get(slot);
+        if (windows == null || time == null) {
+            return false;
+        }
+        for (int[] w : windows) {
+            if (time >= w[0] && time <= w[1] + SMOKE_LINGER_SECONDS) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private Integer lookupDeathGold(Integer slot, Integer time) {
+        Map<Integer, Integer> byTime = slot == null ? null : deathGoldBySlot.get(slot);
+        if (byTime == null || time == null) {
+            return 0;
+        }
+        for (int dt : new int[] { 0, 1, -1, 2, -2 }) {
+            Integer v = byTime.remove(time + dt);
+            if (v != null) {
+                return v;
+            }
+        }
+        return 0;
+    }
+
+    // Same shape as lookupDeathGold, and the same limitation: the bucket for a
+    // second is consumed by the first death that claims it, so two deaths on the
+    // same side within the same second split as everything/nothing. Their sum is
+    // still the gold that side fed.
+    private Integer lookupKillGold(Boolean receivingTeamIsRadiant, Integer time) {
+        Map<Integer, Integer> byTime = receivingTeamIsRadiant == null
+                ? null
+                : killGoldByTeam.get(receivingTeamIsRadiant);
+        if (byTime == null || time == null) {
+            return 0;
+        }
+        for (int dt : new int[] { 0, 1, -1, 2, -2 }) {
+            Integer v = byTime.remove(time + dt);
+            if (v != null) {
+                lastKillGoldKey = receivingTeamIsRadiant + ":" + (time + dt);
+                return v;
+            }
+        }
+        for (int dt : new int[] { 0, 1, -1, 2, -2 }) {
+            Entry other = killGoldTakenBy.get(receivingTeamIsRadiant + ":" + (time + dt));
+            if (other != null) {
+                // another death on this side already took the bucket: that one
+                // reads the whole payout and this one reads 0, so neither number
+                // stands on its own. Their sum still does, and both say so
+                other.gold_fed_shared = true;
+                sharedGoldFed = true;
+                break;
+            }
+        }
+        return 0;
+    }
+
+    private Integer lookupTimeDead(Integer slot, Integer time) {
+        List<int[]> windows = slot == null ? null : deadWindowsBySlot.get(slot);
+        if (windows == null || time == null) {
+            return null;
+        }
+        for (int[] w : windows) {
+            // the life_state flip shows up on the tick after the death event
+            if (w[0] >= time - 1 && w[0] <= time + 3) {
+                return w[1] - w[0];
+            }
+        }
+        return null;
+    }
+
     private List<Entry> processExpand(List<Entry> entries, Metadata meta) {
         List<Entry> output = new ArrayList<>();
-        Integer aegisHolder = null;
-        Integer aegisDeathTime = null;
+        precomputeReincarnations(entries, meta);
+        precomputeMinuteSeries(entries, meta);
+        precomputeSmokeWindows(entries, meta);
+        precomputeAssists(entries, meta);
 
         for (Entry e : entries) {
             String type = e.type;
@@ -472,15 +940,8 @@ public class CreateParsedDataBlob {
                 case "DOTA_COMBATLOG_HEAL":
                     handleHeal(e, output, meta);
                     break;
-                case "DOTA_COMBATLOG_MODIFIER_ADD":
-                    if ("modifier_aegis_regen".equals(e.inflictor)) {
-                        aegisHolder = null;
-                    }
-                    break;
                 case "DOTA_COMBATLOG_DEATH":
-                    Integer[] result = handleDeathCombat(e, output, meta, aegisHolder, aegisDeathTime);
-                    aegisHolder = result[0];
-                    aegisDeathTime = result[1];
+                    handleDeathCombat(e, output, meta);
                     break;
                 case "DOTA_COMBATLOG_ABILITY":
                     handleAbility(e, output, meta);
@@ -528,11 +989,9 @@ public class CreateParsedDataBlob {
                     handleFirstblood(e, output, meta);
                     break;
                 case "CHAT_MESSAGE_AEGIS":
-                    aegisHolder = e.player1;
                     handleAegis(e, output, meta);
                     break;
                 case "CHAT_MESSAGE_AEGIS_STOLEN":
-                    aegisHolder = e.player1;
                     handleAegisStolen(e, output, meta);
                     break;
                 case "CHAT_MESSAGE_DENIED_AEGIS":
@@ -583,6 +1042,17 @@ public class CreateParsedDataBlob {
                     // System.err.println("expand: (WARNING) new entry type " + e.type);
                     break;
             }
+        }
+
+        // emitted after the loop because each assist is paired with its death by
+        // the tick both counters moved, which the pre-scan resolves in full
+        for (Entry assist : assistLog) {
+            expand(assist, output, meta);
+        }
+        if (ambiguousAssists > 0) {
+            System.err.format("assists_log: %s of %s assists shared a tick with"
+                    + " more deaths than could be told apart\n",
+                    ambiguousAssists, assistLog.size());
         }
 
         return output;
@@ -669,8 +1139,7 @@ public class CreateParsedDataBlob {
         expand(heal, output, meta);
     }
 
-    private Integer[] handleDeathCombat(Entry e, List<Entry> output, Metadata meta,
-            Integer aegisHolder, Integer aegisDeathTime) {
+    private void handleDeathCombat(Entry e, List<Entry> output, Metadata meta) {
         String unit = e.sourcename;
         String key = computeIllusionString(e.targetname, e.targetillusion);
 
@@ -685,22 +1154,47 @@ public class CreateParsedDataBlob {
             expand(buildingKill, output, meta);
         }
 
-        Integer slotForKey = meta.hero_to_slot.get(key);
-        if (slotForKey != null && slotForKey.equals(aegisHolder)) {
-            if (aegisDeathTime == null) {
-                aegisDeathTime = e.time;
-                return new Integer[] { aegisHolder, aegisDeathTime };
-            }
-            if (!aegisDeathTime.equals(e.time)) {
-                aegisDeathTime = null;
-                aegisHolder = null;
-            } else {
-                return new Integer[] { aegisHolder, aegisDeathTime };
+        if (consumeReincarnationDeath(meta.hero_to_slot.get(key), e.time)) {
+            return;
+        }
+
+        if (e.targethero != null && e.targethero &&
+                (e.targetillusion == null || !e.targetillusion)) {
+            // deaths_log includes self-kills (e.g. Techies suicide): the death is
+            // real (it counts on the scoreboard and loses gold) even though no
+            // kill is credited below
+            Entry deathLog = new Entry();
+            deathLog.time = e.time;
+            deathLog.unit = key;
+            deathLog.key = unit;
+            deathLog.type = "deaths_log";
+            Integer victimSlot = meta.hero_to_slot.get(key);
+            Integer victimPlayerSlot = victimSlot == null ? null : meta.slot_to_player_slot.get(victimSlot);
+            deathLog.gold_lost = lookupDeathGold(victimSlot, e.time);
+            lastKillGoldKey = null;
+            sharedGoldFed = false;
+            // a suicide pays the other side nothing, so it must not take the
+            // bucket for its second: another death there earned it
+            boolean suicide = e.attackername != null && e.attackername.equals(key)
+                    && (e.attackerillusion == null || !e.attackerillusion);
+            deathLog.gold_fed = suicide ? 0 : lookupKillGold(
+                    victimPlayerSlot == null ? null : !isRadiant(victimPlayerSlot), e.time);
+            deathLog.gold_fed_shared = sharedGoldFed ? Boolean.TRUE : null;
+            deathLog.time_dead = lookupTimeDead(victimSlot, e.time);
+            Entry emitted = expand(deathLog, output, meta);
+            if (lastKillGoldKey != null) {
+                killGoldTakenBy.put(lastKillGoldKey, emitted);
             }
         }
 
-        if (e.attackername != null && e.attackername.equals(key)) {
-            return new Integer[] { aegisHolder, aegisDeathTime };
+        // Suicides (e.g. Techies) are not kills, but only when the attacker is
+        // the victim itself: an illusion OF the victim landing the killing blow
+        // (Dark Portrait, Disruption, Wall of Replica) has the same unit name
+        // while the kill belongs to the illusion's owner, which sourcename
+        // already resolves to
+        if (e.attackername != null && e.attackername.equals(key)
+                && (e.attackerillusion == null || !e.attackerillusion)) {
+            return;
         }
 
         if (e.targethero != null && e.targethero &&
@@ -712,6 +1206,9 @@ public class CreateParsedDataBlob {
             killLog.key = key;
             killLog.tracked_death = e.tracked_death;
             killLog.tracked_sourcename = e.tracked_sourcename;
+            if (wasSmoked(meta.hero_to_slot.get(unit), e.time)) {
+                killLog.smoke = true;
+            }
             killLog.type = "kills_log";
             expand(killLog, output, meta);
 
@@ -733,8 +1230,6 @@ public class CreateParsedDataBlob {
         killed.tracked_sourcename = e.tracked_sourcename;
         killed.greevils_greed_stack = e.greevils_greed_stack;
         expand(killed, output, meta);
-
-        return new Integer[] { aegisHolder, aegisDeathTime };
     }
 
     private void handleAbility(Entry e, List<Entry> output, Metadata meta) {
@@ -1124,6 +1619,29 @@ public class CreateParsedDataBlob {
                 addIntervalData(e, output, meta, "xp_t", e.xp);
                 addIntervalData(e, output, meta, "lh_t", e.lh);
                 addIntervalData(e, output, meta, "dn_t", e.denies);
+                if (e.networth != null) {
+                    // not present in old replays; leave the array empty rather than filling with nulls
+                    addIntervalData(e, output, meta, "networth_t", e.networth);
+                }
+                if (e.camps_stacked != null) {
+                    // not present in old replays; leave the array empty rather than filling with nulls
+                    addIntervalData(e, output, meta, "camps_stacked_t", e.camps_stacked);
+                }
+                if (e.tower_damage != null) {
+                    // not present in old replays; leave the array empty rather than filling with nulls
+                    addIntervalData(e, output, meta, "tower_damage_t", e.tower_damage);
+                }
+                int minuteIdx = e.time / 60;
+                if (e.hero_damage != null) {
+                    // the game's own hero damage counter; not present in old replays,
+                    // which leave the array empty rather than filling with nulls
+                    addIntervalData(e, output, meta, "hero_damage_t", e.hero_damage);
+                }
+                int healCum = heroHealingCumBySlot.getOrDefault(e.slot, 0)
+                        + heroHealingMinuteBySlot.getOrDefault(e.slot, Collections.emptyMap())
+                                .getOrDefault(minuteIdx, 0);
+                heroHealingCumBySlot.put(e.slot, healCum);
+                addIntervalData(e, output, meta, "hero_healing_t", healCum);
             }
         }
 
@@ -1149,7 +1667,7 @@ public class CreateParsedDataBlob {
         expand(interval, output, meta);
     }
 
-    private void expand(Entry e, List<Entry> output, Metadata meta) {
+    private Entry expand(Entry e, List<Entry> output, Metadata meta) {
         if (e.x != null) {
             e.x = Math.round(e.x * 10.0) / 10.0f;
         }
@@ -1171,6 +1689,7 @@ public class CreateParsedDataBlob {
         expanded.slot = slot;
         expanded.player_slot = playerSlot;
         output.add(expanded);
+        return expanded;
     }
 
     private Metadata processMetadata(List<Entry> entries) {
@@ -1220,6 +1739,11 @@ public class CreateParsedDataBlob {
 
         return pauses;
     }
+
+    // Entry types the per-teamfight loop below reacts to; everything else is skipped up front.
+    private static final Set<String> TEAMFIGHT_ENTRY_TYPES = new HashSet<>(Arrays.asList(
+            "killed", "buyback_log", "damage", "healing", "gold_reasons", "xp_reasons",
+            "ability_uses", "item_uses"));
 
     private List<Teamfight> processTeamfights(List<Entry> entries, Metadata meta) {
         Teamfight currTeamfight = null;
@@ -1275,6 +1799,9 @@ public class CreateParsedDataBlob {
         }
 
         for (Entry e : entries) {
+            if (!TEAMFIGHT_ENTRY_TYPES.contains(e.type)) {
+                continue;
+            }
             for (Teamfight tf : teamfights) {
                 if (e.time >= tf.start && e.time <= tf.end) {
                     if ("killed".equals(e.type) && e.targethero != null && e.targethero &&
@@ -1385,9 +1912,11 @@ public class CreateParsedDataBlob {
 
     // Helper methods
     private boolean isArrayField(String type) {
-        return Arrays.asList("times", "gold_t", "lh_t", "dn_t", "xp_t", "obs_log",
+        return Arrays.asList("times", "gold_t", "lh_t", "dn_t", "xp_t", "networth_t",
+                "camps_stacked_t", "tower_damage_t", "hero_damage_t", "hero_healing_t", "obs_log",
                 "sen_log", "obs_left_log", "sen_left_log", "purchase_log", "kills_log",
-                "buyback_log", "runes_log", "connection_log", "neutral_tokens_log",
+                "deaths_log", "assists_log", "buyback_log", "runes_log", "connection_log",
+                "neutral_tokens_log",
                 "neutral_item_history").contains(type);
     }
 
@@ -1424,6 +1953,16 @@ public class CreateParsedDataBlob {
                 return player.dn_t;
             case "xp_t":
                 return player.xp_t;
+            case "networth_t":
+                return player.networth_t;
+            case "camps_stacked_t":
+                return player.camps_stacked_t;
+            case "tower_damage_t":
+                return player.tower_damage_t;
+            case "hero_damage_t":
+                return player.hero_damage_t;
+            case "hero_healing_t":
+                return player.hero_healing_t;
             default:
                 throw new RuntimeException("missing list type " + type);
         }

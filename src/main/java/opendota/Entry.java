@@ -98,6 +98,7 @@ public class Entry implements Cloneable {
     // public Float slow_duration;
     // entity fields
     public Integer gold;
+    public Integer tower_damage;
     public Integer lh;
     public Integer xp;
     public Float x;
@@ -161,12 +162,23 @@ public class Entry implements Cloneable {
     public Integer draft_extime0;
     public Integer draft_extime1;
     public Integer networth;
+    public Integer hero_damage;
     public Integer stage;
     public Boolean posData;
     public Boolean max;
     public Boolean interval;
     public String event;
     public Integer killer;
+    public Boolean smoke;
+    // assists_log fields
+    public Boolean ambiguous;
+    public Integer tick;
+    public List<Integer> assist_slots;
+    // deaths_log fields
+    public Integer gold_lost;
+    public Integer gold_fed;
+    public Boolean gold_fed_shared;
+    public Integer time_dead;
 
     // ===== Deep fact fields (added 2026-06-17, ADR 0004) =====
     // file_header event fields

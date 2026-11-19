@@ -97,8 +97,8 @@ final class UnitStateTracker {
 
     private void observe(Context ctx, int serverTick) {
         Entities entities = ctx.getProcessor(Entities.class);
-        Entity rules = entities.getByDtName("CDOTAGamerulesProxy");
-        Entity players = entities.getByDtName("CDOTA_PlayerResource");
+        Entity rules = entities.stream().filter(skadistats.clarity.processor.entities.Entities.byDtName("CDOTAGamerulesProxy")).findFirst().orElse(null);
+        Entity players = entities.stream().filter(skadistats.clarity.processor.entities.Entities.byDtName("CDOTA_PlayerResource")).findFirst().orElse(null);
         Number start = (Number) property(rules, "m_pGameRules.m_flGameStartTime");
         if (start == null || start.doubleValue() <= 0 || players == null) return;
         Number gameTime = (Number) property(rules, "m_pGameRules.m_fGameTime");
@@ -125,7 +125,7 @@ final class UnitStateTracker {
         var paths = players.getState().fieldPathIterator();
         while (paths.hasNext()) {
             var fp = paths.next();
-            String name = players.getDtClass().getNameForFieldPath(fp);
+            String name = players.getNameForFieldPath(fp);
             if (name.endsWith(".m_hSelectedHero")) indices.add(Integer.parseInt(name.split("\\.")[1]));
         }
         int slot = 0;
